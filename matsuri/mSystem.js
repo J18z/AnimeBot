@@ -608,10 +608,13 @@ async function cmdStartContest(sock, chatId, msg, senderId, args) {
     await reply(sock, chatId, msg, "⚠️ ما تم تحديد قروب المسابقات (متغير MATSURI_CONTEST_CHAT_ID).");
     return;
   }
-  if (!isContestChat(chatId)) {
-    await reply(sock, chatId, msg, "⚠️ هذا الأمر يشتغل بقروب المسابقات فقط.");
+  // يشتغل من قروب المسابقات أو من شات ماتسوري (الأدمن) — والمسابقة دايماً تنجدول على قروب المسابقات
+  const fromContest = isContestChat(chatId);
+  if (!fromContest && !list(cfg().matsuriChatId).includes(chatId)) {
+    await reply(sock, chatId, msg, "⚠️ هذا الأمر يشتغل بقروب المسابقات أو شات ماتسوري فقط.");
     return;
   }
+  const target = fromContest ? chatId : contestChatIds()[0];
   const a = S.toAscii(args).trim();
   let total = 80;
   if (a) {
@@ -629,7 +632,7 @@ async function cmdStartContest(sock, chatId, msg, senderId, args) {
     await reply(sock, chatId, msg, "⚠️ فيه مسابقة شغالة حالياً. أنهها بـ .انهاء المسابقة أول.");
     return;
   }
-  setFlow(chatId, senderId, { type: "contest", step: "pools", total });
+  setFlow(chatId, senderId, { type: "contest", step: "pools", total, target });
   await reply(sock, chatId, msg, `الفقرات المتاحة لمسابقة ${total}:\n${C.sectionList()}\n\nاكتب الفقرات بالاسم أو بالرقم (تقدر تختار أكثر من وحدة، والترتيب اللي تكتبه هو ترتيب الفقرات).`);
 }
 
@@ -653,7 +656,7 @@ async function continueContestFlow(sock, chatId, msg, senderId, f, text) {
       return;
     }
     dropFlow(chatId, senderId);
-    const first = getScheduler().schedule(chatId, f.total, f.pools, t.hour, t.minute);
+    const first = getScheduler().schedule(f.target || chatId, f.total, f.pools, t.hour, t.minute);
     await reply(
       sock,
       chatId,
@@ -889,6 +892,11 @@ function parseCmd(text) {
   return { cmd: m[1].replace(/\s+/g, " "), args: (m[2] || "").trim() };
 }
 
+// أي رسالة بقروب المسابقات = حضور (لفحص البدء)
+function noteActivity(chatId) {
+  if (scheduler) scheduler.noteMessage(chatId);
+}
+
 async function handle(sock, msg, text, chatId, senderId) {
   try {
     return await handleInner(sock, msg, text, chatId, senderId);
@@ -1080,6 +1088,7 @@ module.exports = {
   loadFromDb,
   isMatsuriGroup,
   isAnnounceChat,
+  noteActivity,
   isContestChat,
   getScheduler,
   _buildRegisteredMessages: buildRegisteredMessages,

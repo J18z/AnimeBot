@@ -1046,6 +1046,8 @@ async function handleIncoming(sock, msg) {
   }
   // بالقروبات: participant هو آيدي الشخص الفعلي. بالخاص: remoteJid هو نفسه
   const senderId = msg.key.participant || msg.key.remoteJid;
+  // 🟢 أي رسالة بقروب المسابقات (حتى صورة/ستكر) تعتبر "حضور" لفحص بدء مسابقة ماتسوري
+  if (chatId.endsWith("@g.us")) matsuriSystem.noteActivity(chatId);
   // 🩸 استمارات نقابة هورا — قبل بوابة allowedChats عمداً: قروب هورا المحدد
   // بـHORA_CHAT_ID يشتغل بدون ما نضيفه لـallowedChats، وبقية أوامر البوت
   // (مسابقات...) تبقى محصورة بالقروبات المسموحة فقط
@@ -1082,8 +1084,32 @@ async function handleIncoming(sock, msg) {
     }
     return;
   }
+  // 🔬 .فحص_ملصق (للمالك): رد على ملصق/أي رسالة ← يطبع محتواها الخام (البايتات الكبيرة تتلخص) لتحليل الحقول الجديدة
+  if (isOwner(senderId) && text.trim() === ".فحص_ملصق") {
+    const m0 = msg.message || {};
+    const inner0 = m0.ephemeralMessage?.message || m0.viewOnceMessage?.message || m0;
+    const ci = inner0.extendedTextMessage?.contextInfo;
+    const q = ci && ci.quotedMessage;
+    if (!q) {
+      await sock.sendMessage(chatId, { text: "رد بالأمر على الملصق اللي تبي أفحصه." }, { quoted: msg });
+      return;
+    }
+    const dump = JSON.stringify(
+      { quotedKeys: Object.keys(q), quoted: q, contextInfoKeys: Object.keys(ci) },
+      (k, v) => {
+        if (v && v.type === "Buffer" && Array.isArray(v.data)) return `<bytes ${v.data.length}>`;
+        if (v instanceof Uint8Array) return `<bytes ${v.length}>`;
+        if (v && typeof v === "object" && "low" in v && "high" in v && "unsigned" in v) return `Long:${v.low + v.high * 4294967296}`;
+        return v;
+      },
+      1
+    );
+    console.log("🔬 فحص ملصق:\n" + dump);
+    for (let i = 0; i < dump.length; i += 3500) await sock.sendMessage(chatId, { text: dump.slice(i, i + 3500) }, { quoted: i ? undefined : msg });
+    return;
+  }
   // 💾 .نسخ_الصور (للمالك): يرسل صور Cloudinary كلها كملفات tar (أجزاء) — .استرجاع_الصور: بإرسال الملف بهذا التعليق أو بالرد عليه
-  const bkCmd = text.trim().match(/^\.(نسخ_الصور|استرجاع_الصور)$/);
+  const bkCmd = text.trim().match(/^\.(نسخ_الصور|نسخ_صور|استرجاع_الصور)$/);
   if (bkCmd && isOwner(senderId)) {
     const cloudImages = require("./cloudImages");
     const imageBackup = require("./imageBackup");
@@ -1093,7 +1119,24 @@ async function handleIncoming(sock, msg) {
       return;
     }
     try {
-      if (bkCmd[1] === "نسخ_الصور") {
+      if (bkCmd[1] === "نسخ_صور") {
+        const sendPart = async (buf, fileName) => {
+          await sock.sendMessage(chatId, { document: buf, mimetype: "application/x-tar", fileName, caption: `${fileName} (${(buf.length / 1048576).toFixed(1)}MB)` });
+        };
+        await say("➕ أفحص الصور الجديدة منذ آخر نسخة...");
+        const r = await imageBackup.backupNew(sendPart, (i, tot) => console.log(`💾 نسخ الصور ${i}/${tot}`));
+        if (r.noState) {
+          await say("ما عندي سجل نسخة سابقة. سوّ .نسخ_الصور (الكامل) مرة وحدة أول، وبعدها .نسخ_صور يكمل على اللي بعده.");
+        } else if (!r.added) {
+          await say(`✅ ما فيه صور جديدة (${r.total} صورة كلها منسوخة).`);
+        } else {
+          await say(
+            `✅ انضافت ${r.added} صورة جديدة${r.parts.length ? ` — الملفات: ${r.parts.map((n) => "part" + String(n).padStart(2, "0")).join("، ")}` : ""}.` +
+              (r.replaced ? `\n♻️ part${String(r.replaced).padStart(2, "0")} انرسل من جديد وفيه القديم + الجديد، فاستبدل ملفك القديم به.` : "") +
+              (r.missing.length ? `\n⚠️ ما قدرت أجيب ${r.missing.length} صورة: ${r.missing.slice(0, 10).join(", ")}` : "")
+          );
+        }
+      } else if (bkCmd[1] === "نسخ_الصور") {
         const n = cloudImages.getDocs().length;
         if (!n) {
           await say("ما فيه صور على Cloudinary أنسخها.");

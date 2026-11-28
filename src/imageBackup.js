@@ -47,44 +47,110 @@ function tarUnpack(buf) {
   return files;
 }
 
-// يبني الأجزاء ويسلّمها واحد واحد لـ onPart(buffer, fileName, i, total). يرجع { total, ok, missing:[publicId] }
-async function backupAll(onPart, onProgress) {
-  const docs = cloud.getDocs();
-  if (!docs.length) return { total: 0, ok: 0, missing: [] };
+// ── حالة النسخ (أي صور انحفظت بأي جزء) — بالقاعدة، وبالذاكرة لو ما فيه قاعدة ──
+const { getDb } = require("./db");
+let memState = null;
+async function loadState() {
+  const db = getDb();
+  if (db) {
+    try {
+      const d = await db.collection("imageBackup").findOne({ _id: "state" });
+      return d && Array.isArray(d.parts) ? d : null;
+    } catch (e) {
+      return memState;
+    }
+  }
+  return memState;
+}
+async function saveState(parts) {
+  memState = { _id: "state", parts, updatedAt: Date.now() };
+  const db = getDb();
+  if (db) {
+    try {
+      await db.collection("imageBackup").replaceOne({ _id: "state" }, memState, { upsert: true });
+    } catch (e) {
+      console.error("⚠️ ما قدرت أحفظ حالة النسخ:", e && e.message);
+    }
+  }
+}
+
+// يحزّم docs (بالترتيب) لأجزاء تبدأ من رقم startN ويسلّم كل جزء لـonPart(buffer, fileName, n).
+// يرجع { ok, missing:[publicId], made:[{n, ids, bytes}] }
+async function packDocs(docs, startN, onPart, onProgress) {
   const missing = [];
+  const made = [];
   let ok = 0;
-  let part = [];
-  let partDocs = [];
+  let files = [];
+  let pdocs = [];
+  let ids = [];
   let bytes = 0;
-  // نجمع كل جزء ونرسله فوراً (ما نبقي كل الأجزاء بالذاكرة)
-  const sendPart = async (files, pdocs, idx) => {
+  let n = startN;
+  const send = async () => {
+    if (!pdocs.length) return;
     const manifest = Buffer.from(JSON.stringify({ version: 1, createdAt: Date.now(), docs: pdocs, files: files.map((f) => ({ name: f.name, publicId: f.publicId })) }, null, 1));
     const tar = tarPack([{ name: "manifest.json", data: manifest }, ...files.map((f) => ({ name: f.name, data: f.data }))]);
-    await onPart(tar, `quiz-images-part${String(idx).padStart(2, "0")}.tar`, idx);
+    await onPart(tar, `quiz-images-part${String(n).padStart(2, "0")}.tar`, n);
+    made.push({ n, ids, bytes });
+    n++;
+    files = [];
+    pdocs = [];
+    ids = [];
+    bytes = 0;
   };
-  let idx = 0;
   for (let i = 0; i < docs.length; i++) {
     const d = docs[i];
     try {
       const data = await cloud.fetchOriginal(d.publicId);
-      part.push({ name: `img${String(i + 1).padStart(5, "0")}.bin`, publicId: d.publicId, data });
-      partDocs.push(d);
+      files.push({ name: `img${String(i + 1).padStart(5, "0")}.bin`, publicId: d.publicId, data });
+      pdocs.push(d);
+      ids.push(d._id);
       bytes += data.length;
       ok++;
     } catch (e) {
       missing.push(d.publicId);
-      partDocs.push(d); // البيانات نحفظها حتى لو الصورة ضاعت
     }
     if (onProgress && (i + 1) % 25 === 0) onProgress(i + 1, docs.length);
-    if (bytes >= PART_BYTES) {
-      await sendPart(part, partDocs, ++idx);
-      part = [];
-      partDocs = [];
-      bytes = 0;
-    }
+    if (bytes >= PART_BYTES) await send();
   }
-  if (part.length || partDocs.length) await sendPart(part, partDocs, ++idx);
-  return { total: docs.length, ok, missing, parts: idx };
+  await send();
+  return { ok, missing, made };
+}
+
+// 📦 نسخ كامل: كل الصور من الصفر (يعيد ترقيم الأجزاء ويصفّر الحالة)
+async function backupAll(onPart, onProgress) {
+  const docs = cloud.getDocs();
+  if (!docs.length) return { total: 0, ok: 0, missing: [], parts: 0 };
+  const r = await packDocs(docs, 1, onPart, onProgress);
+  await saveState(r.made);
+  return { total: docs.length, ok: r.ok, missing: r.missing, parts: r.made.length };
+}
+
+// ➕ نسخ تزايدي: بس الصور الجديدة بعد آخر نسخ.
+// لو آخر جزء صغير (أقل من نصف الحجم) ندمجه مع الجديد ونرسله بنفس رقمه (يستبدل القديم عندك)
+async function backupNew(onPart, onProgress) {
+  const state = await loadState();
+  if (!state || !state.parts.length) return { noState: true };
+  const docs = cloud.getDocs();
+  const byId = new Map(docs.map((d) => [d._id, d]));
+  const done = new Set(state.parts.flatMap((p) => p.ids));
+  const fresh = docs.filter((d) => !done.has(d._id));
+  if (!fresh.length) return { total: docs.length, added: 0, parts: [], replaced: null, missing: [] };
+  const keep = state.parts.slice();
+  const last = keep[keep.length - 1];
+  let list = fresh;
+  let startN = last.n + 1;
+  let replaced = null;
+  if (last.bytes < PART_BYTES / 2) {
+    keep.pop();
+    list = [...last.ids.map((id) => byId.get(id)).filter(Boolean), ...fresh];
+    startN = last.n;
+    replaced = last.n;
+  }
+  const r = await packDocs(list, startN, onPart, onProgress);
+  await saveState([...keep, ...r.made]);
+  const freshIds = new Set(fresh.map((d) => d.publicId));
+  const added = fresh.length - r.missing.filter((m) => freshIds.has(m)).length;
+  return { total: docs.length, added, parts: r.made.map((m) => m.n), replaced, missing: r.missing };
 }
 
 // يسترجع جزء: يرفع الصور لحساب Cloudinary الحالي (متغيرات البيئة) بنفس الـpublic_id ويرجّع الوثائق
@@ -119,4 +185,4 @@ async function restorePart(tarBuf, onProgress) {
   return { uploaded, failed, docs: docs.length };
 }
 
-module.exports = { backupAll, restorePart, tarPack, tarUnpack };
+module.exports = { backupAll, backupNew, loadState, restorePart, tarPack, tarUnpack };

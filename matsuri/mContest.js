@@ -23,6 +23,7 @@ const ANNOUNCE_BEFORE_MS = 5 * 60 * 1000; // الإعلان قبل الموعد 
 const START_DELAY_MS = 2000; // بعد "بنبدأ" وقبل اسم أول فقرة
 const COUNTDOWN_WAIT_MS = 6000; // بعد منشن الكل وقبل العد
 const COUNTDOWN_STEP_MS = 1000; // بين 1 و2 و3 وبنبدأ
+const ACTIVITY_WAIT_MS = Number(process.env.MATSURI_ACTIVITY_WAIT_MS) || 30000; // انتظار أي رسالة بعد العد قبل ما نبدأ
 const RIYADH_OFFSET_MS = 3 * 60 * 60 * 1000; // توقيت السعودية UTC+3 (بدون توقيت صيفي)
 const MENTION_CHUNK = 200;
 
@@ -57,6 +58,12 @@ function parseSections(text) {
 }
 
 // ══════════════ المسابقة ══════════════
+// 👥 قلة المشاركين: لو بعد نهاية LOW_CHECK_SECTIONS فقرة ما فيه إلا أقل من LOW_MIN_PLAYERS لاعبين → تنبيه بمنشن للكل
+// ثم LOW_GRACE_Q أسئلة إضافية، ولو ما انضم أحد تتأجل المسابقة لليوم الثاني
+const LOW_CHECK_SECTIONS = 2;
+const LOW_MIN_PLAYERS = 3;
+const LOW_GRACE_Q = 5;
+
 class MatsuriContest extends Contest {
   // opts: { total, pools: [اسم فقرة...], onFinish(contest, reason) }
   constructor(chatId, sock, opts) {
@@ -65,6 +72,11 @@ class MatsuriContest extends Contest {
     this.poolNames = opts.pools.length ? opts.pools : SECTIONS.map((s) => s.name);
     this._buildPlan();
     this.onFinish = opts.onFinish || (async () => {});
+    this.onLowWarn = opts.onLowWarn || (async () => {});
+    this._sectionsEnded = 0;
+    this._lowGraceUntil = null;
+    this._graceSkips = 0;
+    this._lowDone = false;
     this._lastLabel = null;
     this._consecSkips = 0;
     this._skipTimer = null;
@@ -165,7 +177,41 @@ class MatsuriContest extends Contest {
       await this.endContest("done");
       return;
     }
+    if (await this._lowTurnoutCheck()) return;
     this._scheduleAfter();
+  }
+
+  // 👥 فحص قلة المشاركين (يرجع true لو انتهت المسابقة بسببه)
+  async _lowTurnoutCheck() {
+    const rc = this.roundsCompleted;
+    const players = this.scores.size;
+    if (this._lowGraceUntil !== null) {
+      if (players >= LOW_MIN_PLAYERS) {
+        this._lowGraceUntil = null;
+        this._lowDone = true;
+        return false;
+      }
+      if (rc >= this._lowGraceUntil) {
+        await this.endContest("lowturnout");
+        return true;
+      }
+      return false;
+    }
+    if (this._lowDone || rc < 1) return false;
+    if (this._sliceIndex(rc) === this._sliceIndex(rc - 1)) return false; // مو نهاية فقرة
+    this._sectionsEnded += 1;
+    if (this._sectionsEnded < LOW_CHECK_SECTIONS) return false;
+    if (players >= LOW_MIN_PLAYERS) {
+      this._lowDone = true;
+      return false;
+    }
+    this._lowGraceUntil = rc + LOW_GRACE_Q;
+    try {
+      await this.onLowWarn(this, players);
+    } catch (e) {
+      console.error("⚠️ ماتسوري: فشل تنبيه قلة المشاركين:", e && e.message);
+    }
+    return false;
   }
 
   _scheduleAfter(context = "الجولة القادمة") {
@@ -203,12 +249,17 @@ class MatsuriContest extends Contest {
     round.finished = true; // السكب ما يُحسب من إجمالي الأسئلة: يجي سؤال بديل لين تكتمل العدد بالإجابات الصحيحة
     this.clearRoundWatchdog();
     this._consecSkips += 1;
+    if (this._lowGraceUntil !== null) this._graceSkips += 1;
     try {
       await this.sendChat(`*سكب*\nالإجابة: ${round.label}`);
     } catch (e) {
       console.error("⚠️ ماتسوري: فشل إرسال رسالة السكب (نكمل):", e && e.message);
     }
     if (!this.active) return;
+    if (this._lowGraceUntil !== null && this._graceSkips >= LOW_GRACE_Q && this.scores.size < LOW_MIN_PLAYERS) {
+      await this.endContest("lowturnout");
+      return;
+    }
     if (this._consecSkips >= MAX_CONSEC_SKIPS) {
       await this.endContest("idle");
       return;
@@ -414,6 +465,51 @@ function createScheduler(ctx) {
     await sendMentionAll(sock, sch.chatId, "📢 *تذكير*\nالمسابقة بعد 5 دقائق");
   }
 
+  // 🟢 تتبع الحضور (أي رسالة بقروب المسابقة أثناء بدء المسابقة)
+  let activityChat = null;
+  let activityFlag = false;
+  let activityResolve = null;
+  function noteMessage(chatId) {
+    if (!activityChat || chatId !== activityChat) return;
+    activityFlag = true;
+    if (activityResolve) {
+      const r = activityResolve;
+      activityResolve = null;
+      r(true);
+    }
+  }
+  function waitActivity(ms) {
+    if (activityFlag) return Promise.resolve(true);
+    return new Promise((res) => {
+      const t = setTimeout(() => {
+        activityResolve = null;
+        res(activityFlag);
+      }, ms);
+      activityResolve = (v) => {
+        clearTimeout(t);
+        res(v);
+      };
+    });
+  }
+  function finishWait() {
+    activityChat = null;
+    activityFlag = false;
+    activityResolve = null;
+  }
+  // العد 1 2 3 *بنبدأ* (يرجع false لو انلغت الجدولة أثناءه)
+  async function countdown(sock, chatId) {
+    for (const word of ["1", "2", "3", "*بنبدأ*"]) {
+      if (!S.getSchedule()) return false;
+      try {
+        await sock.sendMessage(chatId, { text: word });
+      } catch (e) {
+        console.error("⚠️ ماتسوري: فشل إرسال العد التنازلي (نكمل):", e && e.message);
+      }
+      await sleep(word === "*بنبدأ*" ? START_DELAY_MS : COUNTDOWN_STEP_MS);
+    }
+    return true;
+  }
+
   async function begin(startAt) {
     const sch = S.getSchedule();
     const sock = ctx.getSock();
@@ -427,18 +523,44 @@ function createScheduler(ctx) {
       arm();
       return;
     }
+    activityChat = sch.chatId;
+    activityFlag = false;
     await setGroupOpen(sock, sch.chatId, true);
     await sendMentionAll(sock, sch.chatId, "");
     await sleep(COUNTDOWN_WAIT_MS);
-    for (const word of ["1", "2", "3", "*بنبدأ*"]) {
-      if (!S.getSchedule()) return; // انلغت أثناء العد
+    if (!(await countdown(sock, sch.chatId))) return finishWait();
+    // 🟢 فحص الحضور: لو ما أحد كتب أي شي بـ30 ثانية نمنشن الكل ونعطيهم مهلة ثانية
+    let present = await waitActivity(ACTIVITY_WAIT_MS);
+    if (!S.getSchedule()) return finishWait();
+    if (!present) {
       try {
-        await sock.sendMessage(sch.chatId, { text: word });
+        await sendMentionAll(sock, sch.chatId, "⚠️ *وينكم؟* المسابقة جاهزة، اكتبوا أي شي عشان نبدأ");
       } catch (e) {
-        console.error("⚠️ ماتسوري: فشل إرسال العد التنازلي (نكمل):", e && e.message);
+        console.error("⚠️ ماتسوري: فشل منشن الحضور:", e && e.message);
       }
-      await sleep(word === "*بنبدأ*" ? START_DELAY_MS : COUNTDOWN_STEP_MS);
+      present = await waitActivity(ACTIVITY_WAIT_MS);
+      if (!S.getSchedule()) return finishWait();
+      if (!present) {
+        // نفس الوضع مرة ثانية: نقفل ونأجّل لبكرا
+        try {
+          await sock.sendMessage(sch.chatId, { text: "⏹️ ما حضر أحد، *تتأجل المسابقة لبكرا* ونعيد تقديمها بنفس الوقت 🧧" });
+        } catch (_) {
+          /* تجاهل */
+        }
+        await setGroupOpen(sock, sch.chatId, false);
+        finishWait();
+        arm();
+        return;
+      }
+      try {
+        await sock.sendMessage(sch.chatId, { text: "*نبدأ المسابقة*" });
+      } catch (_) {
+        /* تجاهل */
+      }
+      await sleep(COUNTDOWN_STEP_MS);
+      if (!(await countdown(sock, sch.chatId))) return finishWait();
     }
+    finishWait();
     const cur = S.getSchedule();
     if (!cur) return; // انلغت (.انهاء المسابقة) أثناء الانتظار
     startContest(cur.chatId, cur.total, cur.pools);
@@ -448,7 +570,14 @@ function createScheduler(ctx) {
 
   function startContest(chatId, total, pools) {
     const sock = ctx.getSock();
-    const c = new MatsuriContest(chatId, sock, { total, pools, onFinish: finish });
+    const c = new MatsuriContest(chatId, sock, {
+      total,
+      pools,
+      onFinish: finish,
+      onLowWarn: async (contest, players) => {
+        await sendMentionAll(sock, chatId, `⚠️ *المشاركين قليل* (${players === 1 ? "لاعب واحد" : players === 0 ? "ما فيه أحد" : "لاعبين"} بس)\nانضموا للمسابقة! بنقدم ${LOW_GRACE_Q} أسئلة إضافية، ولو ما انضم أحد تتأجل المسابقة لبكرا.`);
+      },
+    });
     running = c;
     ctx.activeContests.set(chatId, c);
     c.nextRound().catch((e) => console.error("⚠️ ماتسوري: خطأ ببدء المسابقة:", e));
@@ -464,6 +593,15 @@ function createScheduler(ctx) {
     if (!sock) return;
     if (reason === "cancel") return; // إيقاف يدوي (.انهاء المسابقة): بدون قفل ولا حسبة، الأمر نفسه يرد
 
+    if (reason === "lowturnout") {
+      try {
+        await sock.sendMessage(chatId, { text: "⏹️ ما اكتمل عدد المشاركين، *تتأجل المسابقة لبكرا* ونعيد تقديمها بنفس الوقت 🧧" });
+      } catch (_) {
+        /* تجاهل */
+      }
+      await setGroupOpen(sock, chatId, false);
+      return; // بدون حسبة ولا نتائج؛ موعد بكرا مجدول أصلاً (arm بعد البدء)
+    }
     if (reason === "idle") {
       try {
         await sock.sendMessage(chatId, { text: "⏹️ انتهت المسابقة لأنه ما أحد جاوب على آخر 10 أسئلة." });
@@ -580,6 +718,7 @@ function createScheduler(ctx) {
     getRunning() {
       return running;
     },
+    noteMessage,
     startContestNow: startContest, // للاختبارات
     _sectionsInfo: { SECTIONS },
   };
