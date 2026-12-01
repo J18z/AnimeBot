@@ -1,7 +1,7 @@
 require("./signalNoise").install(); // أول شي: يكتم سيل أخطاء التشفير قبل ما تُحمَّل أي مكتبة
 const { loadBaileys } = require("./baileysLoader");
 // تتعبّى بأول main() بعد تحميل المكتبة (تدعم Baileys 6 و7 — شوف baileysLoader.js)
-let makeWASocket, useMultiFileAuthState, DisconnectReason, fetchLatestBaileysVersion;
+let makeWASocket, useMultiFileAuthState, DisconnectReason, fetchLatestBaileysVersion, fetchLatestWaWebVersion;
 const { Boom } = require("@hapi/boom");
 const P = require("pino");
 const fs = require("fs");
@@ -157,6 +157,39 @@ function withTimeout(promise, ms) {
 // صيانة الذاكرة، يتجدولان محاولتان — الثانية تقفل السوكت السليم اللي
 // بنته الأولى وتسبب انقطاع إضافي بدون سبب. الحين أي جدولة جديدة تلغي القديمة
 let reconnectTimer = null;
+// 🔢 اختيار نسخة واتساب للاتصال. خطأ 405 غالباً = واتساب رفض النسخة (قديمة/مرفوضة).
+// نجرب بالترتيب: WA_VERSION (يدوي، مثل 2.3000.1027934701) ← أحدث نسخة من واتساب ويب ← قائمة Baileys،
+// وأي نسخة فشلت بـ405 ننتقل عنها بالمحاولة اللي بعدها
+const failedWaVersions = new Set();
+let currentWaVersionKey = null;
+async function pickWaVersion() {
+  const cands = [];
+  const add = (v, src) => {
+    if (Array.isArray(v) && v.length === 3 && !cands.some((c) => c.key === v.join("."))) cands.push({ v, key: v.join("."), src });
+  };
+  const env = String(process.env.WA_VERSION || "").match(/\d+/g);
+  if (env && env.length === 3) add(env.map(Number), "WA_VERSION");
+  const tryFetch = async (fn, src) => {
+    if (!fn) return;
+    try {
+      const r = await withTimeout(fn(), 8000);
+      if (r && r.version && !r.error) add(r.version, src);
+    } catch (e) {
+      /* نكمل للمصدر اللي بعده */
+    }
+  };
+  await tryFetch(fetchLatestWaWebVersion, "واتساب ويب");
+  await tryFetch(fetchLatestBaileysVersion, "قائمة Baileys");
+  let pick = cands.find((c) => !failedWaVersions.has(c.key));
+  if (!pick && cands.length) {
+    failedWaVersions.clear();
+    pick = cands[0];
+  }
+  currentWaVersionKey = pick ? pick.key : null;
+  console.log(pick ? `🔢 نسخة واتساب: ${pick.key} (من ${pick.src})` : "🔢 نسخة واتساب: افتراضي المكتبة");
+  return pick ? pick.v : undefined;
+}
+
 function scheduleReconnect(ms) {
   clearTimeout(reconnectTimer);
   reconnectTimer = setTimeout(connectSocket, ms);
@@ -802,14 +835,7 @@ async function connectSocketInner() {
     authState = await useMemoryAuthState();
   }
   const { state, saveCreds } = authState;
-  let version;
-  try {
-    // ✅ بمهلة 8 ثواني: لو الطلب علّق، كان قفل الاتصال (connecting) يبقى true للأبد
-    // وما تصير أي إعادة اتصال بعدها
-    if (fetchLatestBaileysVersion) ({ version } = await withTimeout(fetchLatestBaileysVersion(), 8000));
-  } catch (e) {
-    /* نستخدم نسخة المكتبة الافتراضية */
-  }
+  const version = await pickWaVersion();
 
   // ↩️ رجّعنا إعدادات الاتصال لنفس الأصل بالضبط (الافتراضية). كنت أضفت
   // خيارات (تعطيل مزامنة السجل، تجاهل البث، كاش القروب...) وما قدرت أتحقق
@@ -930,6 +956,7 @@ async function connectSocketInner() {
         // "open" وهذا "close"). اتصال يعيش ثواني بس بشكل متكرر = توقيع
         // تعارض جلسات (جهازين/رقمين يحاولون يستخدموا نفس الجلسة بنفس
         // الوقت)، مختلف تمامًا عن مشكلة شبكة عادية
+        if (statusCode === 405 && currentWaVersionKey) failedWaVersions.add(currentWaVersionKey);
         const aliveMs = lastOpenTime ? now - lastOpenTime : null;
         console.log(
           `🔍 [انقطاع] سبب=${statusCode ?? "؟"} | عاش الاتصال قبله=${aliveMs !== null ? aliveMs + "ms" : "لم يفتح أصلاً"} | عداد الانقطاعات المتتالية=${consecutiveCloses}`
@@ -3518,7 +3545,7 @@ setInterval(() => {
 async function main() {
   loopGuard.start();
   mediaHealth.setReconnect(() => softReconnect()); // إصلاح تلقائي لو الصور علقت (راجع mediaHealth.js)
-  ({ makeWASocket, useMultiFileAuthState, DisconnectReason, fetchLatestBaileysVersion } = await loadBaileys());
+  ({ makeWASocket, useMultiFileAuthState, DisconnectReason, fetchLatestBaileysVersion, fetchLatestWaWebVersion } = await loadBaileys());
   require("./versionInfo").logVersions();
   startHealthServer(); // يفتح منفذ HTTP بسيط (يحتاجه Render وأشباهه)
 
