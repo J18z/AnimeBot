@@ -45,6 +45,7 @@ const topTitles = {
   reverse: { title: "تــوب الـعـكـس", icon: "🔄", compact: "عـكـس" },
   scramble: { title: "تــوب الـتـرتـيـب", icon: "🔀", compact: "تـرتـيـب" },
   repeat: { title: "تــوب الـتـكـرار", icon: "🔁", compact: "تـكـرار" },
+  blur: { title: "تــوب الـتـغـبـيـش", icon: "🌫️", compact: "تـغـبـيـش" },
   // ✅ توب الكتابة حسب عدد الكلمات بالضبط (أمر .توب كت <رقم> الجديد) —
   // منفصلة تماماً عن "writing" فوق (اللي هو أمر .توب كت العادي، ما اتغيّر)
   writing1: { title: "تـوب كـتـابـة كـلـمـة", icon: "✒️", compact: "كـتـابـة كـلـمـة" },
@@ -80,7 +81,8 @@ function formatTopSection(poolType, entries, subtitle = TOP_SUBTITLE_ALL) {
 // رسالة .توب العام (كل الفقرات مع بعض)، أو نسختها لـ .توب جوالات
 function formatCombinedTop(entriesByType, subtitle = TOP_SUBTITLE_ALL) {
   let out = `${TOP_HEADER}\n${TOP_DIVIDER}\n◞تــوب الـفـقـرات╎˼‏🔝˹⤹◜\n${subtitle}\n`;
-  TOP_ORDER.forEach((poolType) => {
+  // التغبيش يظهر فقط لو الطالب مرّر بياناته (قروب مفعّل)
+  (entriesByType.blur ? [...TOP_ORDER, "blur"] : TOP_ORDER).forEach((poolType) => {
     const { compact, icon } = topTitles[poolType];
     out += `${TOP_DIVIDER2}\n*✠ تــوب 3 ${compact} • ${icon}◜*\n\n`;
     const entries = entriesByType[poolType] || [];
@@ -212,7 +214,8 @@ function formatQuestionsList(items) {
 // لكل فقرة، لنفس الشخص اللي طلب الأمر
 function formatMyPoints(entriesByType, displayName, userId) {
   let out = `${TOP_HEADER}\n${TOP_DIVIDER}\n◞تــوب الـنـقـاط╎˼‏🔝˹⤹◜\n     ◝${nameOf(userId, displayName)}⇆${who(userId)}◟\n`;
-  TOP_ORDER.forEach((poolType) => {
+  // التغبيش يظهر فقط لو الطالب مرّر بياناته (قروب مفعّل)
+  (entriesByType.blur ? [...TOP_ORDER, "blur"] : TOP_ORDER).forEach((poolType) => {
     const { compact, icon } = topTitles[poolType];
     out += `${TOP_DIVIDER2}\n*✠ تــوب 5 ${compact} • ${icon}◜*\n\n`;
     const entries = entriesByType[poolType] || [];

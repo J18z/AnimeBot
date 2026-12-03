@@ -205,7 +205,7 @@ async function upsertDocs(list) {
 }
 
 // نعيد قراءة الصور من القاعدة كل فترة: الصور اللي ينقلها سكربت النقل من برا تظهر بدون إعادة تشغيل
-function startAutoReload(everyMs = 5 * 60 * 1000) {
+function startAutoReload(everyMs = 30 * 60 * 1000) {
   const t = setInterval(() => loadFromDb().catch(() => {}), everyMs);
   if (t.unref) t.unref();
 }

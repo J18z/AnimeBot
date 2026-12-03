@@ -43,7 +43,7 @@ async function loadFromDb() {
   }
 }
 
-function startAutoReload(everyMs = 5 * 60 * 1000) {
+function startAutoReload(everyMs = 30 * 60 * 1000) {
   const t = setInterval(() => loadFromDb().catch(() => {}), everyMs);
   if (t.unref) t.unref();
 }

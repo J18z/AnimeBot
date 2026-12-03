@@ -37,6 +37,7 @@ const CONFIRM_WAIT_MS = 4000;
 const MIN_PLAUSIBLE_ELAPSED_MS = {
   writing: 500, // الكتابة
   images: 600, // الصور
+  blur: 600, // التغبيش
   questions: 600, // الأسئلة
   counts: 1000, // التعداد
   dismantle: 700, // التفكيك
@@ -178,21 +179,24 @@ class Contest {
   // أسئلة الفقرة، وقتها تبدأ له دورة جديدة عشوائية (القروبات الثانية ما تتأثر). الصور مقفولة "حسب الإجابة"
   // (صور مختلفة بنفس الإجابة = سؤال واحد، شوف answerGroups.js)
   // 🔒🔒 قفل داخل قفل: بعد ما يتحدد "سؤال" الصورة (مجموعة الإجابة)، نختار منه صورة ما انعرضت قبل بهذا القروب
-  _pickImageVariant(pool, keyFn, item) {
+  _pickImageVariant(pool, keyFn, item, varName = "images_var") {
     if (!item) return item;
     const k = keyFn(item);
     const group = pool.filter((it) => keyFn(it) === k);
-    return usedStore.pickWithin("images_var", group, this.chatId) || item;
+    return usedStore.pickWithin(varName, group, this.chatId) || item;
   }
 
   pickItem(poolType) {
     let pool;
+    const isImg = poolType === "images" || poolType === "blur";
+    const varName = poolType === "blur" ? "blur_var" : "images_var";
     if (poolType === "images") pool = store.getImages();
+    else if (poolType === "blur") pool = require("./blurImages").getItems(); // 🌫️ بنك التغبيش (منفصل تماماً عن الصور)
     else if (poolType === "questions") pool = store.getQuestions();
     else if (poolType === "counts") pool = store.getCounts();
 
     if (!pool || pool.length === 0) return null;
-    const keyFn = poolType === "images" ? imageKeyFn(pool) : (it) => it.id;
+    const keyFn = isImg ? imageKeyFn(pool) : (it) => it.id;
     if (this.finishMode) {
       // 🏁 بالفنش: صورة/سؤال/تعداد ما يتكرر أبداً داخل نفس الفنش بنفس القروب. القفل العادي لحاله ما يضمن هذا:
       // لو خلص البنك بنص الفنش ينصفّر القفل ويقدر يرجع شي انعرض قبل. فنتذكر اللي طلع بهذا الفنش ونستبعده
@@ -206,10 +210,10 @@ class Contest {
         item = usedStore.pick(poolType, pool, keyFn, undefined, this.chatId);
       }
       if (item) seen.add(keyFn(item));
-      return poolType === "images" ? this._pickImageVariant(pool, keyFn, item) : item;
+      return isImg ? this._pickImageVariant(pool, keyFn, item, varName) : item;
     }
     const picked = usedStore.pick(poolType, pool, keyFn, undefined, this.chatId); // قفل لهذا القروب بس
-    return poolType === "images" ? this._pickImageVariant(pool, keyFn, picked) : picked;
+    return isImg ? this._pickImageVariant(pool, keyFn, picked, varName) : picked;
   }
 
   // فقرة الكتابة: يسحب 1-3 كلمات من بنك كلمات واحد بنفس نظام الوزن
@@ -405,10 +409,11 @@ class Contest {
     try {
       const nextType = this.pickPoolType();
       this._plannedPoolType = nextType;
-      if (nextType !== "images") return;
-      const item = this.pickItem("images");
+      if (nextType !== "images" && nextType !== "blur") return;
+      const item = this.pickItem(nextType);
       if (!item) return;
       this._plannedImageItem = item;
+      this._plannedBlur = nextType === "blur";
       const promise = this._prepareImage(item.file);
       promise.catch(() => {}); // الخطأ يُعالج وقت الاستخدام الفعلي
       this._prefetched = { file: item.file, promise };
@@ -423,12 +428,14 @@ class Contest {
     // صورة انحجزت للجولة القادمة ولا انرسلت (انتهت/انلغت المسابقة): نفك قفلها
     // عشان ما تنحسب مستخدمة وهي ما ظهرت لأحد
     if (this._plannedImageItem) {
-      const imgs = store.getImages();
+      const blur = !!this._plannedBlur;
+      const imgs = blur ? require("./blurImages").getItems() : store.getImages();
       if (imgs && imgs.length) {
-        usedStore.release("images", imageKeyFn(imgs)(this._plannedImageItem), this.chatId);
-        usedStore.release("images_var", this._plannedImageItem.id, this.chatId);
+        usedStore.release(blur ? "blur" : "images", imageKeyFn(imgs)(this._plannedImageItem), this.chatId);
+        usedStore.release(blur ? "blur_var" : "images_var", this._plannedImageItem.id, this.chatId);
       }
     }
+    this._plannedBlur = false;
     this._plannedPoolType = null;
     this._plannedImageItem = null;
     this._prefetched = null;
@@ -521,21 +528,21 @@ class Contest {
       slots = [[label]];
     } else {
       let item;
-      if (poolType === "images" && this._plannedImageItem) {
+      if ((poolType === "images" || poolType === "blur") && this._plannedImageItem) {
         item = this._plannedImageItem;
         this._plannedImageItem = null;
       } else {
         item = this.pickItem(poolType);
       }
       if (!item) {
-        await this.sendChat(`⚠️ ما فيه أسئلة متوفرة لفقرة "${poolType}". أضف بيانات بملف data/${poolType}.json`);
+        await this.sendChat(poolType === "blur" ? "⚠️ ما فيه صور تغبيش. أضف بـ .ضف تغ" : `⚠️ ما فيه أسئلة متوفرة لفقرة "${poolType}". أضف بيانات بملف data/${poolType}.json`);
         return;
       }
       points = item.points || 1;
       questionText = item.question;
 
       // صورة بإجابتين أو أكثر (type: "count" أو answers مصفوفة مصفوفات): تنعامل مثل سؤال التعداد
-      const multiImage = poolType === "images" && (item.type === "count" || Array.isArray(item.answers[0]));
+      const multiImage = (poolType === "images" || poolType === "blur") && (item.type === "count" || Array.isArray(item.answers[0]));
       if ((poolType === "questions" && item.type === "count") || multiImage) {
         slots = item.answers;
         required = item.required;
@@ -586,7 +593,7 @@ class Contest {
       // الكلمات بين نجمتين مع بعض بدون شرطات (*مايكي رايلي ساسكي*) — بكل المسابقات
       const preview = `*${slots.map((s) => s[0]).join(" ")}*`;
       sentMsg = await this.sendChat(preview);
-    } else if (poolType === "images") {
+    } else if (poolType === "images" || poolType === "blur") {
       try {
         sentMsg = await this._sendImageQuestion(this._lastItem.file);
         this._imgFailStreak = 0;

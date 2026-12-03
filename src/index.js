@@ -26,6 +26,9 @@ const { formatSeconds, randomHamzaPattern } = require("./utils");
 const { isCommandText } = require("./commandWords");
 const sessionHealer = createHealer({ purge: purgeUserKeys });
 const groupBulk = require("./groupBulk");
+const reminders = require("./reminders");
+const blurImages = require("./blurImages");
+const blurCommands = require("./blurCommands");
 const { startHealthServer, setQr, clearQr, setPairingCode } = require("./healthServer");
 const dmPermissions = require("./dmPermissions");
 const topLock = require("./topLock");
@@ -539,7 +542,7 @@ async function startPractice(chatId, sock, msg, poolType, extraOpts = {}) {
   await safeStartFirstRound(chatId, sock, contest);
 }
 
-const endlessTypeLabels = { images: "صور", writing: "كتابة", counts: "تعداد", questions: "أسئلة", dismantle: "تفكيك", reverse: "عكس", scramble: "ترتيب", repeat: "تكرار" };
+const endlessTypeLabels = { blur: "تغبيش", images: "صور", writing: "كتابة", counts: "تعداد", questions: "أسئلة", dismantle: "تفكيك", reverse: "عكس", scramble: "ترتيب", repeat: "تكرار" };
 
 // يبدأ مسابقة مستمرة (ما تتوقف تلقائياً، بس بأمر إيقاف مخصص)
 async function startEndless(chatId, sock, msg, senderId, poolType, extraOpts = {}) {
@@ -596,24 +599,27 @@ const POOL_MENU_LABELS = {
   6: "ترتيب",
   7: "عكس",
   8: "تكرار",
+  9: "تغبيش", // مخفية: تظهر فقط بالقروبات المفعّلة (.تفعيل_تغبيش)
 };
-const POOL_MENU_TYPES = { 1: "writing", 2: "images", 3: "questions", 4: "counts", 5: "dismantle", 6: "scramble", 7: "reverse", 8: "repeat" };
+const POOL_MENU_TYPES = { 1: "writing", 2: "images", 3: "questions", 4: "counts", 5: "dismantle", 6: "scramble", 7: "reverse", 8: "repeat", 9: "blur" };
 const CLASSIC_FOUR = ["writing", "images", "questions", "counts"];
 const ALL_EIGHT = ["writing", "images", "questions", "counts", "dismantle", "scramble", "reverse", "repeat"];
 
-function poolSelectionMenuText() {
+function poolSelectionMenuText(chatId) {
   let out = "🎯 اختر الفقرات (رد برقم أو أكثر مفصولين بمسافة، أو اكتب \"الكل\"):\n\n";
   out += "0. فنش عادي (كتابة، صور، أسئلة، تعداد)\n";
-  for (const n of [1, 2, 3, 4, 5, 6, 7, 8]) out += `${n}. ${POOL_MENU_LABELS[n]}\n`;
-  out += `\n*˼‏مثال: 1 2 3 (كتابة+صور+أسئلة) — أو اكتب "الكل" لكل الفقرات الثمانية⋄◟*`;
+  const blurOn = blurImages.isEnabled(chatId);
+  for (const n of blurOn ? [1, 2, 3, 4, 5, 6, 7, 8, 9] : [1, 2, 3, 4, 5, 6, 7, 8]) out += `${n}. ${POOL_MENU_LABELS[n]}\n`;
+  out += `\n*˼‏مثال: 1 2 3 (كتابة+صور+أسئلة) — أو اكتب "الكل" لكل الفقرات ${blurOn ? "التسع" : "الثمانية"}⋄◟*`;
   return out;
 }
 
 // يحلل رد المستخدم على قائمة اختيار الفقرات. يرجع مصفوفة أنواع فقرات، أو
 // null لو الرد مو صالح (رقم غير موجود بالقائمة، أو نص فاضي)
-function parsePoolSelection(text) {
+function parsePoolSelection(text, chatId) {
   const t = text.trim();
-  if (t === "الكل") return [...ALL_EIGHT];
+  const blurOn = blurImages.isEnabled(chatId);
+  if (t === "الكل") return blurOn ? [...ALL_EIGHT, "blur"] : [...ALL_EIGHT];
   const parts = t.split(/\s+/);
   if (parts.length === 0) return null;
   const chosen = new Set();
@@ -622,7 +628,7 @@ function parsePoolSelection(text) {
     if (!Number.isInteger(n) || String(n) !== p) return null;
     if (n === 0) {
       CLASSIC_FOUR.forEach((t) => chosen.add(t));
-    } else if (POOL_MENU_TYPES[n]) {
+    } else if (POOL_MENU_TYPES[n] && (n !== 9 || blurOn)) {
       chosen.add(POOL_MENU_TYPES[n]);
     } else {
       return null; // رقم غير موجود بالقائمة
@@ -690,8 +696,15 @@ function modScope(senderId, chatId) {
 }
 
 // أسماء عرض الفقرات + اختصاراتها (نفس اختصارات أوامر البدء بدون نقطة/ف)
-const poolLabels = { writing: "كتابة", images: "صور", questions: "أسئلة", counts: "تعداد", dismantle: "تفكيك", reverse: "عكس", scramble: "ترتيب", repeat: "تكرار" };
-const topTypeMap = { ص: "images", كت: "writing", تع: "counts", سس: "questions", فك: "dismantle", تف: "dismantle", عك: "reverse", تر: "scramble", تك: "repeat" };
+const poolLabels = { blur: "تغبيش", writing: "كتابة", images: "صور", questions: "أسئلة", counts: "تعداد", dismantle: "تفكيك", reverse: "عكس", scramble: "ترتيب", repeat: "تكرار" };
+const topTypeMap = { تغ: "blur", ص: "images", كت: "writing", تع: "counts", سس: "questions", فك: "dismantle", تف: "dismantle", عك: "reverse", تر: "scramble", تك: "repeat" };
+
+// ترتيب الفقرات بـ.توب/.نقاطي: التغبيش ينضاف بالقروبات المفعّلة فقط (غيرها ما تدري عنه)
+function topOrderFor(chatId) {
+  return blurImages.isEnabled(chatId) ? [...templates.TOP_ORDER, "blur"] : templates.TOP_ORDER;
+}
+// نوع فقرة "تغ" بغير قروب مفعّل = أمر مجهول (تجاهل صامت). المالك يمر
+const blurHiddenHere = (shortType, chatId, senderId) => shortType === "تغ" && !blurImages.isEnabled(chatId) && !isOwner(senderId);
 
 // السجل التراكمي بدون الخاملين (يتخفّون لين يسجلون من جديد) — نفس القائمة لـ.سجل و.حذف سجل
 function visibleStandings() {
@@ -845,6 +858,12 @@ async function connectSocketInner() {
     ...(version ? { version } : {}),
     logger: P({ level: "silent" }),
   };
+  // (اختياري) مهلات الاتصال من إعدادات الاستضافة — لو الشبكة بطيئة وتجي 408:
+  // WA_CONNECT_TIMEOUT_MS (الافتراضي 20000) و WA_KEEPALIVE_MS (الافتراضي 30000). بدونها نبقى على الافتراضي
+  const ct = Number(process.env.WA_CONNECT_TIMEOUT_MS);
+  const ka = Number(process.env.WA_KEEPALIVE_MS);
+  if (ct > 0) sockOptions.connectTimeoutMs = ct;
+  if (ka > 0) sockOptions.keepAliveIntervalMs = ka;
   // (اختياري) كاش بيانات القروب — شوف GROUP_CACHE فوق
   if (GROUP_CACHE) sockOptions.cachedGroupMetadata = async (jid) => getGroupMeta(jid, () => sock);
   const sock = makeWASocket(sockOptions);
@@ -1111,6 +1130,12 @@ async function handleIncoming(sock, msg) {
     }
     return;
   }
+  // ⏰ .تذكير [@منشن] [نص] (للمالك والادمنية بكل مكان): يسأل عن الوقت (24 ساعة بتوقيت السعودية) ويمنشن بنفس الشات
+  if (/^\.تذكير(\s|$)/.test(text.trim()) || reminders.parseTime(text) !== undefined) {
+    const staff = isOwner(senderId) || admins.isAdmin(senderId) || admins.isStaff(senderId, chatId);
+    const ments = groupBulk.allTargets(msg);
+    if (await reminders.handle(sock, msg, text, chatId, senderId, staff, ments.length ? [ments[0]] : [])) return;
+  }
   // 🔬 .فحص_ملصق (للمالك): رد على ملصق/أي رسالة ← يطبع محتواها الخام (البايتات الكبيرة تتلخص) لتحليل الحقول الجديدة
   if (isOwner(senderId) && text.trim() === ".فحص_ملصق") {
     const m0 = msg.message || {};
@@ -1243,14 +1268,14 @@ async function handleIncoming(sock, msg) {
       await sock.sendMessage(chatId, { text: "✅ تم إلغاء طلب اختيار الفقرات المعلّق." }, { quoted: msg });
       return;
     } else if (senderId === pending.starterId) {
-      const selected = parsePoolSelection(text);
+      const selected = parsePoolSelection(text, chatId);
       if (!selected) {
         return; // رد مو صالح — نتجاهله بصمت، ننتظر رد صحيح بدون ما نرسل تنبيهات متكررة
       }
       pendingPoolSelection.delete(chatId);
 
       const isClassicFour = selected.length === 4 && CLASSIC_FOUR.every((t) => selected.includes(t));
-      const isAllSeven = selected.length === 7;
+      const isAllSeven = selected.length >= 8;
       const selectionLabel = isAllSeven
         ? "كل الفقرات"
         : isClassicFour
@@ -2159,6 +2184,9 @@ if (rejectChangeMatch) {
     return;
   }
 
+  // 🌫️ أوامر إدارة التغبيش (للمالك، مخفية)
+  if (await blurCommands.handle(sock, msg, text, chatId, senderId, { isOwner, unwrap: unwrapMessageContent, download: downloadContentFromMessage })) return;
+
   // .ضف ص <اسم> ... = نفس .ضف للصور
   const imgText = text.replace(/^\.ضف\s+ص(?=\s|$)/, ".ضف");
   const addImgMatch = imgText.match(/^\.ضف(?=\s|$)(?:\s+(\S+))?(?:\s+([\s\S]+))?$/);
@@ -2653,9 +2681,10 @@ if (rejectChangeMatch) {
   }
 
   // أمر .توب أو .توب <نوع>: يعرض أفضل الأوقات (3 لكل الفقرات، أو 5 لفقرة محددة)
-  const topMatch = text.match(/^\.توب(?:\s+(ص|كت|تع|سس|فك|تف|عك|تر|تك))?$/);
+  const topMatch = text.match(/^\.توب(?:\s+(ص|كت|تع|سس|فك|تف|عك|تر|تك|تغ))?$/);
   if (topMatch) {
     const shortType = topMatch[1];
+    if (blurHiddenHere(shortType, chatId, senderId)) return;
     let out, mentions;
 
     if (shortType) {
@@ -2666,7 +2695,7 @@ if (rejectChangeMatch) {
     } else {
       const entriesByType = {};
       mentions = [];
-      for (const poolType of templates.TOP_ORDER) {
+      for (const poolType of topOrderFor(chatId)) {
         const entries = leaderboard.getTop(poolType, 3);
         entriesByType[poolType] = entries;
         entries.forEach((e) => mentions.push(e.userId));
@@ -2690,7 +2719,7 @@ if (rejectChangeMatch) {
       return;
     }
     const entriesByType = {};
-    for (const poolType of templates.TOP_ORDER) {
+    for (const poolType of topOrderFor(chatId)) {
       entriesByType[poolType] = personalHistory.getTop(senderId, poolType, 5);
     }
     const anyEntry = Object.values(entriesByType).flat()[0];
@@ -2704,7 +2733,7 @@ if (rejectChangeMatch) {
   if (text === ".توب جوالات") {
     const entriesByType = {};
     const mentions = [];
-    for (const poolType of templates.TOP_ORDER) {
+    for (const poolType of topOrderFor(chatId)) {
       const entries = leaderboard.getTopFiltered(poolType, 3, (e) => isMobileEligible(e.userId, chatId));
       entriesByType[poolType] = entries;
       entries.forEach((e) => mentions.push(e.userId));
@@ -2715,8 +2744,9 @@ if (rejectChangeMatch) {
   }
 
   // أمر .توب <نوع> جوال: زي .توب <نوع> بس بس الأشخاص المسجلين كجوال
-  const topMobileMatch = text.match(/^\.توب (ص|كت|تع|سس|فك|تف|عك|تر|تك) جوال$/);
+  const topMobileMatch = text.match(/^\.توب (ص|كت|تع|سس|فك|تف|عك|تر|تك|تغ) جوال$/);
   if (topMobileMatch) {
+    if (blurHiddenHere(topMobileMatch[1], chatId, senderId)) return;
     const poolType = topTypeMap[topMobileMatch[1]];
     const entries = leaderboard.getTopFiltered(poolType, 5, (e) => isMobileEligible(e.userId, chatId));
     const out = templates.formatTopSection(poolType, entries, templates.TOP_SUBTITLE_MOBILE);
@@ -2750,8 +2780,9 @@ if (rejectChangeMatch) {
   // (كلها، أو فقرة وحدة، أو سجل شخص معين بس لو فيه منشن/اسم) — مخصص
   // لصاحب البوت بس
   // "كت_3" = بنك الكتابة بعدد كلمات محدد (1 إلى 5) — مستقل تماماً عن "كت" العام
-  const resetTopMatch = text.match(/^\.ريسيت توب(?:\s+(ص|كت_[1-5١-٥]|كت|تع|سس|فك|تف|عك|تر|تك))?(?:\s+(.+))?$/);
+  const resetTopMatch = text.match(/^\.ريسيت توب(?:\s+(ص|كت_[1-5١-٥]|كت|تع|سس|فك|تف|عك|تر|تك|تغ))?(?:\s+(.+))?$/);
   if (resetTopMatch) {
+    if (blurHiddenHere(resetTopMatch[1], chatId, senderId)) return;
     if (!canRun(senderId, text, chatId)) {
       await sock.sendMessage(chatId, { text: "⛔ هذا الأمر مخصص لصاحب البوت بس." }, { quoted: msg });
       return;
@@ -2976,13 +3007,14 @@ if (rejectChangeMatch) {
   //    بأرقام النقاط المراد حذفها (تنحذف من .نقاطي ومن التوب تلقائياً، وتصعد
   //    نتيجته التالية للتوب لو تستاهل). <شخص> = منشن / اسم / رقم تسجيل
   //    (1 للجوالات، 1_خارجي للخارجي)
-  const resetPointsMatch = text.match(/^\.ريسيت نقاط(?:\s+(ص|كت|تع|سس|فك|تف|عك|تر|تك))?(?:\s+(.+))?$/);
+  const resetPointsMatch = text.match(/^\.ريسيت نقاط(?:\s+(ص|كت|تع|سس|فك|تف|عك|تر|تك|تغ))?(?:\s+(.+))?$/);
   if (resetPointsMatch) {
     if (!canRun(senderId, text, chatId)) {
       await sock.sendMessage(chatId, { text: "⛔ هذا الأمر مخصص لصاحب البوت بس." }, { quoted: msg });
       return;
     }
     const shortType = resetPointsMatch[1];
+    if (blurHiddenHere(shortType, chatId, senderId)) return;
     const trailingText = resetPointsMatch[2];
     const mentioned = getMentionedJid(msg);
     pendingPointDeletion.delete(senderId); // أي قائمة سابقة معلّقة تنلغي
@@ -3098,7 +3130,7 @@ if (rejectChangeMatch) {
       hamzaMode: hamzaCheckMain.hamzaMode,
       expiresAt: Date.now() + POOL_SELECTION_TIMEOUT_MS,
     });
-    await sock.sendMessage(chatId, { text: poolSelectionMenuText() }, { quoted: msg });
+    await sock.sendMessage(chatId, { text: poolSelectionMenuText(chatId) }, { quoted: msg });
     return;
   }
 
@@ -3193,7 +3225,7 @@ if (rejectChangeMatch) {
       hamzaMode: hamzaCheckMixed.hamzaMode,
       expiresAt: Date.now() + POOL_SELECTION_TIMEOUT_MS,
     });
-    await sock.sendMessage(chatId, { text: poolSelectionMenuText() }, { quoted: msg });
+    await sock.sendMessage(chatId, { text: poolSelectionMenuText(chatId) }, { quoted: msg });
     return;
   }
 
@@ -3201,6 +3233,11 @@ if (rejectChangeMatch) {
 
   if (text === ".ص") {
     await startPractice(chatId, sock, msg, "images");
+    return;
+  }
+  // 🌫️ تغبيش: مخفية، تشتغل فقط بالقروبات المفعّلة (.تفعيل_تغبيش). بغيرها تجاهل صامت
+  if (text === ".تغ" && blurImages.isEnabled(chatId)) {
+    await startPractice(chatId, sock, msg, "blur");
     return;
   }
   if (text === ".تع") {
@@ -3248,6 +3285,10 @@ if (rejectChangeMatch) {
     const h = stripHamzaSuffix(text);
     if (h.text === ".مسص") {
       await startEndless(chatId, sock, msg, senderId, "images", { hamzaMode: h.hamzaMode });
+      return;
+    }
+    if (h.text === ".مستغ" && blurImages.isEnabled(chatId)) {
+      await startEndless(chatId, sock, msg, senderId, "blur", { hamzaMode: h.hamzaMode });
       return;
     }
     if (h.text === ".مسس") {
@@ -3309,6 +3350,10 @@ if (rejectChangeMatch) {
   }
   if (text === ".سس") {
     await stopEndless(chatId, sock, msg, "questions");
+    return;
+  }
+  if (text === ".ستغ" && blurImages.isEnabled(chatId)) {
+    await stopEndless(chatId, sock, msg, "blur");
     return;
   }
   if (text === ".ستع") {
@@ -3413,7 +3458,7 @@ if (rejectChangeMatch) {
       return;
     }
     if (contest.endless) {
-      const stopCmdFor = { writing: ".سكت", images: ".سص", questions: ".سس", counts: ".ستع", dismantle: ".ستف", reverse: ".سعك", scramble: ".ستر", repeat: ".ستك" };
+      const stopCmdFor = { writing: ".سكت", images: ".سص", questions: ".سس", counts: ".ستع", dismantle: ".ستف", reverse: ".سعك", scramble: ".ستر", repeat: ".ستك", blur: ".ستغ" };
       await sock.sendMessage(
         chatId,
         { text: `⚠️ هذي مسابقة مستمرة، ما توقف بـ .انهاء. استخدم: ${stopCmdFor[contest.contestType]}` },
@@ -3553,6 +3598,7 @@ async function main() {
   await Promise.all([
     usedStore.loadFromDb(),
     cloudImages.loadFromDb().then(() => cloudImages.startAutoReload()),
+    blurImages.loadFromDb(),
     extraData.loadFromDb().then(() => extraData.startAutoReload()),
     leaderboard.loadFromDb(),
     personalHistory.loadFromDb(),
@@ -3579,6 +3625,7 @@ async function main() {
   await instanceLock.acquireWithRetry();
   matsuriSystem.init({ getSock: () => currentSock, getGroupMeta: (jid) => getGroupMeta(jid, () => currentSock), activeContests });
   await connectSocket();
+  await reminders.init({ getSock: () => currentSock });
   matsuriSystem.start();
   maintenance.start();
   inactivity.start((userId) => isOwner(userId)); // 🧹 تنظيف الخاملين (7 أيام: يتخفّون، 15 يوم: تتصفّر سجلاتهم)
