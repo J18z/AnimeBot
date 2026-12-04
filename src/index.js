@@ -28,6 +28,7 @@ const sessionHealer = createHealer({ purge: purgeUserKeys });
 const groupBulk = require("./groupBulk");
 const reminders = require("./reminders");
 const blurImages = require("./blurImages");
+const hiddenCommands = require("./hiddenCommands");
 const blurCommands = require("./blurCommands");
 const { startHealthServer, setQr, clearQr, setPairingCode } = require("./healthServer");
 const dmPermissions = require("./dmPermissions");
@@ -322,6 +323,11 @@ function isOwner(senderId) {
 
 // ⚙️ يقدر ينفّذ هذا الأمر؟ صاحب البوت دايماً، والادمن (.ترقية ادمن) بس لو الأمر داخل حزمته (شوف admins.js)
 // ادمن الشات (.ترقية شات) يشتغل له أمر الحزمة بس داخل شاته (chatId)
+// 🌫️ أوامر التغبيش مخفية: ما تنعرض بالقوائم/الحزمة إلا بقروب مفعّل فيه التغبيش
+const hideBlurKeys = (arr, chatId) => (blurImages.isEnabled(chatId) ? arr : arr.filter((k) => !admins.BLUR_KEYS.includes(k)));
+// أسئلة نعم/لا المعلّقة للمالك (إضافة أمر تغبيش لحزمة بقروب غير مفعّل، أو إرسال .مخفي بقروب)
+const pendingYesNo = new Map(); // chatId|sender -> { kind, ... , until }
+const YESNO_TTL_MS = 2 * 60 * 1000;
 function canRun(senderId, text, chatId) {
   return isOwner(senderId) || admins.canUse(senderId, text) || (!!chatId && admins.canUseInChat(senderId, chatId, text));
 }
@@ -1130,6 +1136,38 @@ async function handleIncoming(sock, msg) {
     }
     return;
   }
+  // 🕶️ .مخفي (للمالك): كل الأوامر المخفية. بالخاص يرسلها مباشرة، وبالقروب يسأل أول
+  if (text.trim() === ".مخفي") {
+    if (!isOwner(senderId)) return; // مخفي: تجاهل صامت لغير المالك
+    if (!isGroupChat(chatId)) {
+      await sock.sendMessage(chatId, { text: hiddenCommands.text() }, { quoted: msg });
+    } else {
+      pendingYesNo.set(`${chatId}|${senderId}`, { kind: "hidden", until: Date.now() + YESNO_TTL_MS });
+      await sock.sendMessage(chatId, { text: "🕶️ هذا قروب، الأوامر المخفية تنرسل بالخاص عادة. أرسلها هنا فعلاً؟ (نعم/لا)" }, { quoted: msg });
+    }
+    return;
+  }
+  // رد نعم/لا على سؤال معلّق للمالك
+  {
+    const pk = `${chatId}|${senderId}`;
+    const pend = pendingYesNo.get(pk);
+    if (pend && Date.now() > pend.until) pendingYesNo.delete(pk);
+    else if (pend && isOwner(senderId) && /^(نعم|ايه|أيه|اي|لا|لأ|كلا)$/.test(text.trim())) {
+      pendingYesNo.delete(pk);
+      const yes = /^(نعم|ايه|أيه|اي)$/.test(text.trim());
+      if (pend.kind === "hidden") {
+        await sock.sendMessage(chatId, { text: yes ? hiddenCommands.text() : "تمام، ما أرسلتها." }, { quoted: msg });
+      } else if (pend.kind === "pkgblur") {
+        if (!yes) await sock.sendMessage(chatId, { text: "تمام، ما انضاف." }, { quoted: msg });
+        else {
+          const ok = pend.scope === "chat" ? admins.chatPkgAdd(pend.key) : admins.pkgAdd(pend.key);
+          const lbl = pend.scope === "chat" ? "حزمة ادمنز الشات" : "حزمة الادمن";
+          await sock.sendMessage(chatId, { text: ok ? `✅ انضاف .${pend.key} لـ${lbl} (يشتغل لهم بالقروبات المفعّل فيها التغبيش فقط).` : `.${pend.key} موجود بـ${lbl} أصلاً.` }, { quoted: msg });
+        }
+      }
+      return;
+    }
+  }
   // ⏰ .تذكير [@منشن] [نص] (للمالك والادمنية بكل مكان): يسأل عن الوقت (24 ساعة بتوقيت السعودية) ويمنشن بنفس الشات
   if (/^\.تذكير(\s|$)/.test(text.trim()) || reminders.parseTime(text) !== undefined) {
     const staff = isOwner(senderId) || admins.isAdmin(senderId) || admins.isStaff(senderId, chatId);
@@ -1161,10 +1199,19 @@ async function handleIncoming(sock, msg) {
     return;
   }
   // 💾 .نسخ_الصور (للمالك): يرسل صور Cloudinary كلها كملفات tar (أجزاء) — .استرجاع_الصور: بإرسال الملف بهذا التعليق أو بالرد عليه
-  const bkCmd = text.trim().match(/^\.(نسخ_الصور|نسخ_صور|استرجاع_الصور)$/);
+    // 🌫️ نفس الأوامر لبنك التغبيش (مخفية): .نسخ_التغبيش (كامل) / .نسخ_تغبيش (تزايدي) / .استرجاع_التغبيش — تقبل مسافة بدل _
+  const bkBlur = text.trim().match(/^\.(نسخ[_ ]التغبيش|نسخ[_ ]تغبيش|استرجاع[_ ](?:ال)?تغبيش)$/);
+  const bkCmd = bkBlur
+    ? [null, /^استرجاع/.test(bkBlur[1]) ? "استرجاع_الصور" : /التغبيش/.test(bkBlur[1]) ? "نسخ_الصور" : "نسخ_صور"]
+    : text.trim().match(/^\.(نسخ_الصور|نسخ_صور|استرجاع_الصور)$/);
   if (bkCmd && isOwner(senderId)) {
     const cloudImages = require("./cloudImages");
     const imageBackup = require("./imageBackup");
+    const BT = bkBlur ? imageBackup.BLUR : imageBackup.IMAGES; // الهدف: التغبيش أو الصور
+    const noun = bkBlur ? "التغبيش" : "الصور";
+    const cmdFull = bkBlur ? ".نسخ_التغبيش" : ".نسخ_الصور";
+    const cmdInc = bkBlur ? ".نسخ_تغبيش" : ".نسخ_صور";
+    const cmdRestore = bkBlur ? ".استرجاع_التغبيش" : ".استرجاع_الصور";
     const say = (t) => sock.sendMessage(chatId, { text: t }, { quoted: msg });
     if (!cloudImages.enabled()) {
       await say("⚠️ Cloudinary غير مفعّل (متغيرات CLOUDINARY_* ناقصة).");
@@ -1176,9 +1223,9 @@ async function handleIncoming(sock, msg) {
           await sock.sendMessage(chatId, { document: buf, mimetype: "application/x-tar", fileName, caption: `${fileName} (${(buf.length / 1048576).toFixed(1)}MB)` });
         };
         await say("➕ أفحص الصور الجديدة منذ آخر نسخة...");
-        const r = await imageBackup.backupNew(sendPart, (i, tot) => console.log(`💾 نسخ الصور ${i}/${tot}`));
+        const r = await imageBackup.backupNew(sendPart, (i, tot) => console.log(`💾 نسخ ${noun} ${i}/${tot}`), BT);
         if (r.noState) {
-          await say("ما عندي سجل نسخة سابقة. سوّ .نسخ_الصور (الكامل) مرة وحدة أول، وبعدها .نسخ_صور يكمل على اللي بعده.");
+          await say(`ما عندي سجل نسخة سابقة. سوّ ${cmdFull} (الكامل) مرة وحدة أول، وبعدها ${cmdInc} يكمل على اللي بعده.`);
         } else if (!r.added) {
           await say(`✅ ما فيه صور جديدة (${r.total} صورة كلها منسوخة).`);
         } else {
@@ -1189,9 +1236,9 @@ async function handleIncoming(sock, msg) {
           );
         }
       } else if (bkCmd[1] === "نسخ_الصور") {
-        const n = cloudImages.getDocs().length;
+        const n = BT.docs().length;
         if (!n) {
-          await say("ما فيه صور على Cloudinary أنسخها.");
+          await say(`ما فيه صور ${noun} على Cloudinary أنسخها.`);
           return;
         }
         await say(`💾 أجهّز نسخة لـ ${n} صورة... بيوصلك الملف على أجزاء، لا تسوي شي لين أقول خلصت.`);
@@ -1199,9 +1246,10 @@ async function handleIncoming(sock, msg) {
           async (buf, fileName) => {
             await sock.sendMessage(chatId, { document: buf, mimetype: "application/x-tar", fileName, caption: `${fileName} (${(buf.length / 1048576).toFixed(1)}MB)` });
           },
-          (i, tot) => console.log(`💾 نسخ الصور ${i}/${tot}`)
+          (i, tot) => console.log(`💾 نسخ ${noun} ${i}/${tot}`),
+          BT
         );
-        await say(`✅ خلصت: ${r.ok}/${r.total} صورة بـ ${r.parts} ملف.${r.missing.length ? `\n⚠️ ما قدرت أجيب ${r.missing.length} صورة (ضايعة من Cloudinary؟): ${r.missing.slice(0, 10).join(", ")}${r.missing.length > 10 ? "..." : ""}` : ""}\n\nاحفظ الملفات عندك. للاسترجاع: غيّر متغيرات CLOUDINARY_* للحساب الجديد، وارسل كل ملف بتعليق .استرجاع_الصور`);
+        await say(`✅ خلصت: ${r.ok}/${r.total} صورة بـ ${r.parts} ملف.${r.missing.length ? `\n⚠️ ما قدرت أجيب ${r.missing.length} صورة (ضايعة من Cloudinary؟): ${r.missing.slice(0, 10).join(", ")}${r.missing.length > 10 ? "..." : ""}` : ""}\n\nاحفظ الملفات عندك. للاسترجاع: غيّر متغيرات CLOUDINARY_* للحساب الجديد، وارسل كل ملف بتعليق ${cmdRestore}`);
       } else {
         const m0 = msg.message || {};
         const inner = m0.ephemeralMessage?.message || m0.viewOnceMessage?.message || m0;
@@ -1211,14 +1259,14 @@ async function handleIncoming(sock, msg) {
           inner.extendedTextMessage?.contextInfo?.quotedMessage?.documentMessage ||
           inner.extendedTextMessage?.contextInfo?.quotedMessage?.documentWithCaptionMessage?.message?.documentMessage;
         if (!docMsg) {
-          await say("ارسل ملف النسخة (.tar) وحط تعليقه .استرجاع_الصور — أو رد على الملف بالأمر.");
+          await say(`ارسل ملف النسخة (.tar) وحط تعليقه ${cmdRestore} — أو رد على الملف بالأمر.`);
           return;
         }
         await say("⏳ أحمّل الملف وأرفع الصور للحساب الحالي...");
         const stream = await downloadContentFromMessage(docMsg, "document");
         const chunks = [];
         for await (const c of stream) chunks.push(c);
-        const r = await imageBackup.restorePart(Buffer.concat(chunks), (i, tot) => console.log(`💾 استرجاع ${i}/${tot}`));
+        const r = await imageBackup.restorePart(Buffer.concat(chunks), (i, tot) => console.log(`💾 استرجاع ${i}/${tot}`), BT);
         await say(`✅ انرفعت ${r.uploaded} صورة ورجعت بياناتها (${r.docs}).${r.failed.length ? `\n⚠️ فشل ${r.failed.length}: ${r.failed.slice(0, 10).join(", ")}` : ""}`);
       }
     } catch (e) {
@@ -1408,7 +1456,7 @@ async function handleIncoming(sock, msg) {
   }
 
   // 📖 أقسام المساعدة: .مسابقات / .تسجيل / .الترتيب للجميع. .المطور للمالك بس. .ادمن للادمنية والمالك (يعرض بس الأوامر المسموحة لهم)
-  const SECTION_TEXT = { ".مسابقات": helpMenus.CONTESTS, ".تسجيل": helpMenus.REGISTRATION, ".الترتيب": helpMenus.RANKING };
+  const SECTION_TEXT = { ".مسابقات": helpMenus.contestsText(blurImages.isEnabled(chatId)), ".تسجيل": helpMenus.REGISTRATION, ".الترتيب": helpMenus.RANKING };
   if (SECTION_TEXT[text]) {
     await sock.sendMessage(chatId, { text: SECTION_TEXT[text] }, { quoted: msg });
     return;
@@ -1418,7 +1466,7 @@ async function handleIncoming(sock, msg) {
       await sock.sendMessage(chatId, { text: "⛔ هذا القسم للمطور فقط." }, { quoted: msg });
       return;
     }
-    await sock.sendMessage(chatId, { text: helpMenus.buildOwnerMenu() }, { quoted: msg });
+    await sock.sendMessage(chatId, { text: helpMenus.buildOwnerMenu(blurImages.isEnabled(chatId)) }, { quoted: msg });
     return;
   }
   if (text === ".ادمن") {
@@ -1431,7 +1479,7 @@ async function handleIncoming(sock, msg) {
     }
     // المالك والادمن العام: كل الحزمة. ادمن الشات بس: أوامره المحصورة بالقروب
     const chatOnly = !owner && !globalAdmin && chatAdmin;
-    const allowed = new Set(chatOnly ? admins.chatPkgList() : admins.pkgList());
+    const allowed = new Set(hideBlurKeys(chatOnly ? admins.chatPkgList() : admins.pkgList(), chatId));
     await sock.sendMessage(chatId, { text: helpMenus.buildAdminMenu(allowed, chatOnly) }, { quoted: msg });
     return;
   }
@@ -1731,7 +1779,7 @@ if (rejectChangeMatch) {
   // الادمن (.ترقية ادمن) يستخدم أوامر "الحزمة" بس، وما يقدر يستخدمها ضد صاحب البوت أو شخص عليه حصانة
   const ownerOnlyDeny = () => sock.sendMessage(chatId, { text: "⛔ هذا الأمر مخصص لصاحب البوت بس." }, { quoted: msg });
   const pkgBullets = (arr) => (arr.length ? arr.map((k) => `- .${k}`).join("\n") : "- ما فيه");
-  const pkgText = () => admins.pkgList().map((k) => "." + k).join("، ") || "(فاضية)";
+  const pkgText = () => hideBlurKeys(admins.pkgList(), chatId).map((k) => "." + k).join("، ") || "(فاضية)";
 
   const promoteMatch = text.match(/^\.ترقي[ةه] [اإ]داري[ةه]?(?:\s+(.+))?$/);
   if (promoteMatch) {
@@ -1794,12 +1842,48 @@ if (rejectChangeMatch) {
   }
 
   // .اضافة امر <اسم الأمر> / .حذف امر <اسم الأمر> (أو .حذف <اسم الأمر>): تعديل حزمة الادمن
+  // 📦 .اضافة امر_شات <أمر> / .حذف امر_شات <أمر>: حزمة ادمنز الشات (مستقلة عن حزمة الادمن العام)
+  const chatPkgAddMatch = text.match(/^\.(?:اضافة|إضافة) امر[_ ]شات\s+(.+)$/);
+  if (chatPkgAddMatch) {
+    if (!isOwner(senderId)) return ownerOnlyDeny();
+    const key = admins.resolveKey(chatPkgAddMatch[1]);
+    if (!key) {
+      await sock.sendMessage(chatId, { text: `⚠️ ما أعرف هذا الأمر. الأوامر اللي تنضاف:\n${hideBlurKeys(admins.DELEGABLE, chatId).map((k) => "." + k).join("، ")}` }, { quoted: msg });
+      return;
+    }
+    if (admins.BLUR_KEYS.includes(key) && !blurImages.isEnabled(chatId)) {
+      pendingYesNo.set(`${chatId}|${senderId}`, { kind: "pkgblur", scope: "chat", key, until: Date.now() + YESNO_TTL_MS });
+      await sock.sendMessage(chatId, { text: `⚠️ القروب غير مفعل فيه فقرة التغبيش، هل تريد اضافته رغم ذلك؟ (نعم/لا)` }, { quoted: msg });
+      return;
+    }
+    const added = admins.chatPkgAdd(key);
+    const warn = admins.isChatScoped(key) ? "" : "\n⚠️ هذا الأمر يمس بيانات كل القروبات (مو محصور بقروب)، ادمن الشات بيقدر يستخدمه.";
+    await sock.sendMessage(chatId, { text: (added ? `✅ انضاف .${key} لحزمة ادمنز الشات.` : `.${key} موجود بحزمة ادمنز الشات أصلاً.`) + warn }, { quoted: msg });
+    return;
+  }
+  const chatPkgDelMatch = text.match(/^\.حذف امر[_ ]شات\s+(.+)$/);
+  if (chatPkgDelMatch) {
+    if (!isOwner(senderId)) return ownerOnlyDeny();
+    const key = admins.resolveKey(chatPkgDelMatch[1]);
+    if (!key) {
+      await sock.sendMessage(chatId, { text: `⚠️ ما أعرف هذا الأمر. حزمة ادمنز الشات الحين: ${hideBlurKeys(admins.chatPkgList(), chatId).map((k) => "." + k).join("، ") || "(فاضية)"}` }, { quoted: msg });
+      return;
+    }
+    await sock.sendMessage(chatId, { text: admins.chatPkgRemove(key) ? `✅ انحذف .${key} من حزمة ادمنز الشات.` : `.${key} مو بحزمة ادمنز الشات أصلاً.` }, { quoted: msg });
+    return;
+  }
+
   const pkgAddMatch = text.match(/^\.(?:اضافة|إضافة) امر\s+(.+)$/);
   if (pkgAddMatch) {
     if (!isOwner(senderId)) return ownerOnlyDeny();
     const key = admins.resolveKey(pkgAddMatch[1]);
     if (!key) {
-      await sock.sendMessage(chatId, { text: `⚠️ ما أعرف هذا الأمر. الأوامر اللي تنضاف للحزمة:\n${admins.DELEGABLE.map((k) => "." + k).join("، ")}` }, { quoted: msg });
+      await sock.sendMessage(chatId, { text: `⚠️ ما أعرف هذا الأمر. الأوامر اللي تنضاف للحزمة:\n${hideBlurKeys(admins.DELEGABLE, chatId).map((k) => "." + k).join("، ")}\n(لحزمة ادمنز الشات: .اضافة امر_شات <الأمر>)` }, { quoted: msg });
+      return;
+    }
+    if (admins.BLUR_KEYS.includes(key) && !blurImages.isEnabled(chatId)) {
+      pendingYesNo.set(`${chatId}|${senderId}`, { kind: "pkgblur", scope: "general", key, until: Date.now() + YESNO_TTL_MS });
+      await sock.sendMessage(chatId, { text: `⚠️ القروب غير مفعل فيه فقرة التغبيش، هل تريد اضافته رغم ذلك؟ (نعم/لا)` }, { quoted: msg });
       return;
     }
     const added = admins.pkgAdd(key);
@@ -2185,7 +2269,7 @@ if (rejectChangeMatch) {
   }
 
   // 🌫️ أوامر إدارة التغبيش (للمالك، مخفية)
-  if (await blurCommands.handle(sock, msg, text, chatId, senderId, { isOwner, unwrap: unwrapMessageContent, download: downloadContentFromMessage })) return;
+  if (await blurCommands.handle(sock, msg, text, chatId, senderId, { isOwner, unwrap: unwrapMessageContent, download: downloadContentFromMessage, canRun: (t) => admins.canUse(senderId, t) || admins.canUseInChat(senderId, chatId, t) })) return;
 
   // .ضف ص <اسم> ... = نفس .ضف للصور
   const imgText = text.replace(/^\.ضف\s+ص(?=\s|$)/, ".ضف");
@@ -2450,11 +2534,12 @@ if (rejectChangeMatch) {
     const label = (id) => `${registration.getTitle(id) || registration.getDisplayName(id) || "بدون اسم"} ~ @${id.split("@")[0]}`;
     const adminIds = admins.listAdmins();
     const immuneIds = admins.listImmune();
-    const inPkg = admins.pkgList();
+    const inPkg = hideBlurKeys(admins.pkgList(), chatId);
     const chatAdminIds = isGroupChat(chatId) ? admins.listChatAdmins(chatId) : [];
     const outText = helpMenus.buildPackageText({
       pkg: inPkg,
-      more: admins.DELEGABLE.filter((k) => !inPkg.includes(k)),
+      more: hideBlurKeys(admins.DELEGABLE, chatId).filter((k) => !inPkg.includes(k)),
+      chatPkg: hideBlurKeys(admins.chatPkgList(), chatId),
       adminLines: adminIds.map(label),
       immuneLines: immuneIds.map(label),
       chatInfo: isGroupChat(chatId) ? { locked: admins.isChatLocked(chatId), adminLines: chatAdminIds.map(label) } : null,

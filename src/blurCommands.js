@@ -27,9 +27,12 @@ async function handle(sock, msg, text, chatId, senderId, d) {
   const isCmd =
     new RegExp(`^\\.(?:ضف|حذف|عرض)\\s+${NAME}(?:\\s|$)`).test(t) || new RegExp(`^\\.قائمة_${NAME}$`).test(t) || /^\.(?:تفعيل|تعطيل)_تغبيش$/.test(t);
   if (!isCmd) return false;
-  if (!d.isOwner(senderId)) return true; // مخفية: تجاهل صامت لغير المالك
+  // مخفية: تجاهل صامت لغير المسموح. المالك دايماً؛ غيره (ادمن بحزمته) فقط بقروب مفعّل فيه التغبيش
+  const owner = d.isOwner(senderId);
+  if (!owner && !(blur.isEnabled(chatId) && d.canRun(t))) return true;
 
   if (t === ".تفعيل_تغبيش" || t === ".تعطيل_تغبيش") {
+    if (!owner) return true;
     if (!/@g\.us$/.test(chatId)) return (await reply("⚠️ استخدمه داخل القروب اللي تبي تفعّل فيه الفقرة."), true);
     if (t === ".تفعيل_تغبيش") await reply(blur.enable(chatId) ? "✅ تم تفعيل فقرة التغبيش بهذا القروب (رقم 9 بقائمة .ف، وأوامر .تغ .مستغ .ستغ)." : "ℹ️ الفقرة مفعّلة هنا من قبل.");
     else await reply(blur.disable(chatId) ? "✅ تم تعطيل فقرة التغبيش بهذا القروب." : "ℹ️ الفقرة مو مفعّلة هنا أصلاً.");

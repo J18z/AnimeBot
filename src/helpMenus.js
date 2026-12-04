@@ -246,6 +246,17 @@ const SECTIONS = [
     ],
   },
   {
+    blur: true, // مخفي: يظهر فقط بالقروبات المفعّل فيها التغبيش
+    title: "إدارة الـتـغـبـيـش • 🌫️◜",
+    entries: [
+      { keys: ["ضف تغ"], text: "⪦ .ضـف تـغ <اسم> <الإجابات> :\n> إضافة صورة مغبّشة لبنك التغبيش (أرسلها مع الأمر أو رد عليها). نفس صيغة .ضف (مثال: .ضف تغ naruto ناروتو|نارتو). بدون إجابات: صورة إضافية لنفس الشخصية. (.ضف تغبيش نفس الشي)" },
+      { keys: ["حذف تغ"], text: "⪦ .حـذف تـغ <اسم> [رقم] :\n> حذف كل صور شخصية التغبيش، أو صورة محددة برقمها." },
+      { keys: ["قائمة_تغ"], text: "⪦ .قـائـمـة_تـغ :\n> عرض شخصيات التغبيش وعدد صور كل وحدة." },
+      { keys: ["عرض تغ"], text: "⪦ .عـرض تـغ <اسم> [رقم] :\n> عرض صورة التغبيش مع إجابتها." },
+      { keys: null, text: "⪦ .تـفـعـيـل_تـغـبـيـش / .تـعـطـيـل_تـغـبـيـش :\n> تفعيل/تعطيل الفقرة بهذا القروب (للمالك فقط)." },
+    ],
+  },
+  {
     title: "إدارة الـمـسـابـقـات • 🏁◜",
     entries: [
       { keys: ["همزات"], text: "⪦ .هـمـزات :\n> تحويل الفنش الشغال من عادي إلى همزات بدون ما يتغير شيء بالحسبة أو الفقرات (يختار البوت النمط، ويرسل نكمل ثم السؤال)." },
@@ -291,8 +302,8 @@ function renderSection(sec, texts, notes) {
 }
 
 // قسم المطور: كل شي
-function buildOwnerMenu() {
-  const parts = SECTIONS.map((sec) =>
+function buildOwnerMenu(blurOn = false) {
+  const parts = SECTIONS.filter((sec) => !sec.blur || blurOn).map((sec) =>
     renderSection(
       sec,
       sec.entries.map((e) => e.text),
@@ -332,7 +343,7 @@ function buildAdminMenu(allowed, chatOnly = false) {
 
 // ───────── .حزمة (للمالك) ─────────
 // pkg: أوامر الحزمة، more: الممكن إضافتها، admins/immune/chatAdmins: نصوص جاهزة "اللقب ~ @المنشن"
-function buildPackageText({ pkg, more, adminLines, immuneLines, chatInfo }) {
+function buildPackageText({ pkg, more, adminLines, immuneLines, chatInfo, chatPkg }) {
   const list = (arr) => (arr.length ? arr.map((x) => `- ${x}`).join("\n") : "- ما فيه");
   let out = `> 📦 حـزمـة الادمـن:\n${list(pkg.map((k) => "." + k))}`;
   out += `\n\n> الـمـمـكـن اضـافـتـهـا:\n${list(more.map((k) => "." + k))}`;
@@ -342,7 +353,15 @@ function buildPackageText({ pkg, more, adminLines, immuneLines, chatInfo }) {
     out += `\n\n> 💬 هـذا الـشـات: ${chatInfo.locked ? "🔒 مـقـفـول" : "🔓 مـفـتـوح"}`;
     out += `\n> 👥 ادمـنـز هـذا الـشـات فـقـط:\n${list(chatInfo.adminLines)}`;
   }
+  if (chatPkg) out += `\n\n> 📦 اوامـر ادمـنـز الـشـات:\n${list(chatPkg.map((k) => "." + k))}`;
   return out;
 }
 
-module.exports = { MAIN, CONTESTS, REGISTRATION, RANKING, buildOwnerMenu, buildAdminMenu, buildPackageText };
+// 🌫️ سطور التغبيش بقسم المسابقات: تنضاف فقط بالقروبات المفعّلة
+function contestsText(blurOn) {
+  if (!blurOn) return CONTESTS;
+  const anchor = "> مستمرة تكرار. الإيقاف: .ستك\n";
+  return CONTESTS.replace(anchor, `${anchor}⪦ .تـغ :\n> سؤال تغبيش (صورة مغبّشة).\n⪦ .مـسـتـغ :\n> مستمرة تغبيش. الإيقاف: .ستغ\n`);
+}
+
+module.exports = { contestsText, MAIN, CONTESTS, REGISTRATION, RANKING, buildOwnerMenu, buildAdminMenu, buildPackageText };

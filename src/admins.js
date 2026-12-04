@@ -40,6 +40,10 @@ const DELEGABLE = [
   "ضف تع",
   "ضف س",
   "حذف صورة",
+  "ضف تغ",
+  "حذف تغ",
+  "عرض تغ",
+  "قائمة_تغ",
   "عرض",
   "قائمة_صور",
   "قائمة_ص",
@@ -50,6 +54,8 @@ const DELEGABLE = [
   "تعديل تع",
   "تعديل س",
 ];
+// 🌫️ أوامر التغبيش المخفية: تظهر وتشتغل فقط بالقروبات المفعّل فيها التغبيش (.تفعيل_تغبيش)
+const BLUR_KEYS = ["ضف تغ", "حذف تغ", "عرض تغ", "قائمة_تغ"];
 const DEFAULT_PACKAGE = ["ايقاف", "الغاء ايقاف", "حظر", "الغاء حظر", "ازالة", "قفل الاوامر", "فتح الاوامر", "منشن", "طرد", "قفل قروب", "فتح قروب", "همزات", "الغ", "ترقية", "خفض"];
 // الأوامر اللي أثرها ينحصر بقروب واحد — ادمن الشات يستخدم منها بس (مهما انضاف للحزمة).
 // الباقي (ازالة، ريسيت...) يمس بيانات عامة لكل القروبات فهو للادمن العام وصاحب البوت بس
@@ -68,8 +74,14 @@ const chatAdmins = new Map(); // chatId -> Set(userId)
 // 🔒 شاتات مقفولة (.قفل الاوامر): أوامر البوت فيها للمالك والادمنية بس
 const lockedChats = new Set();
 const pkg = new Set(DEFAULT_PACKAGE);
+// 📦 حزمة ادمنز الشات (مستقلة عن حزمة الادمن العام): .اضافة امر_شات / .حذف امر_شات
+const chatPkg = new Set(DEFAULT_PACKAGE.filter((k) => CHAT_SCOPED.includes(k)));
 
 // تطبيع للمقارنة بس (التشكيل، اختلاف الهمزات/الألف، المسافات المكررة) — عشان "إيقاف" = "ايقاف"
+// "ضف تغبيش" = "ضف تغ" (نفس الأمر المخفي)
+function blurAlias(n) {
+  return n.replace(/^(ضف|حذف|عرض) تغبيش(?= |$)/, "$1 تغ").replace(/^قائمه?_تغبيش$/, "قائمه_تغ");
+}
 function norm(s) {
   return String(s || "")
     .normalize("NFKC")
@@ -86,14 +98,14 @@ const SORTED_KEYS = [...DELEGABLE].sort((a, b) => b.length - a.length); // ال�
 
 // يحوّل نص مكتوب (من .اضافة امر ...) لاسم أمر معروف، أو null
 function resolveKey(typed) {
-  const n = norm(typed).replace(/^\./, "");
+  const n = blurAlias(norm(typed).replace(/^\./, ""));
   return DELEGABLE.find((k) => norm(k) === n) || null;
 }
 
 // أي أمر معروف هذا النص؟ (يطابق بأطول اسم أمر يبدأ فيه النص)
 function commandKeyOf(text) {
   if (!text || text[0] !== ".") return null;
-  const n = norm(text).replace(/^\./, "");
+  const n = blurAlias(norm(text).replace(/^\./, ""));
   for (const k of SORTED_KEYS) {
     const nk = norm(k);
     if (n === nk || n.startsWith(nk + " ")) return k;
@@ -123,12 +135,14 @@ function isChatAdmin(userId, chatId) {
 function canUseInChat(userId, chatId, text) {
   if (!isChatAdmin(userId, chatId)) return false;
   const k = commandKeyOf(text);
-  return !!k && pkg.has(k) && CHAT_SCOPED.includes(k);
+  return !!k && chatPkg.has(k);
 }
 // أوامر ادمن الشات الحالية (الحزمة ∩ المحصورة بالقروب)
 function chatPkgList() {
-  return DELEGABLE.filter((k) => pkg.has(k) && CHAT_SCOPED.includes(k));
+  return DELEGABLE.filter((k) => chatPkg.has(k));
 }
+// الأمر يمس بيانات عامة (مو محصور بقروب)؟ نحذّر المالك وقت إضافته لحزمة الشات
+const isChatScoped = (k) => CHAT_SCOPED.includes(k) || BLUR_KEYS.includes(k);
 // ادمن عام أو ادمن هذا الشات (بدون المالك — المالك يتفحص خارجياً)
 function isStaff(userId, chatId) {
   return admins.has(userId) || isChatAdmin(userId, chatId);
@@ -237,6 +251,27 @@ function pkgRemove(key) {
   persistPackage();
   return true;
 }
+async function persistChatPackage() {
+  const db = getDb();
+  if (!db) return;
+  try {
+    await db.collection("adminPackage").updateOne({ _id: "chatCommands" }, { $set: { list: [...chatPkg] } }, { upsert: true });
+  } catch (err) {
+    console.error("خطأ حفظ حزمة ادمنز الشات:", err.message);
+  }
+}
+function chatPkgAdd(key) {
+  if (chatPkg.has(key)) return false;
+  chatPkg.add(key);
+  persistChatPackage();
+  return true;
+}
+function chatPkgRemove(key) {
+  if (!chatPkg.has(key)) return false;
+  chatPkg.delete(key);
+  persistChatPackage();
+  return true;
+}
 function pkgList() {
   return DELEGABLE.filter((k) => pkg.has(k));
 }
@@ -268,6 +303,16 @@ async function loadFromDb() {
       }
       if (added || !Array.isArray(doc.known)) await persistPackage();
     }
+    // حزمة ادمنز الشات: أول مرة (ما انحفظت) نبذرها من الحزمة المحفوظة ∩ الأوامر المحصورة بالقروب (نفس السلوك القديم)
+    const cdoc = await db.collection("adminPackage").findOne({ _id: "chatCommands" });
+    if (cdoc && Array.isArray(cdoc.list)) {
+      chatPkg.clear();
+      cdoc.list.filter((k) => DELEGABLE.includes(k)).forEach((k) => chatPkg.add(k));
+    } else {
+      chatPkg.clear();
+      [...pkg].filter((k) => CHAT_SCOPED.includes(k)).forEach((k) => chatPkg.add(k));
+      await persistChatPackage();
+    }
     (await db.collection("lockedChats").find({}).toArray()).forEach((d) => lockedChats.add(d._id));
     (await db.collection("chatAdmins").find({}).toArray()).forEach((d) => {
       if (Array.isArray(d.users) && d.users.length) chatAdmins.set(d._id, new Set(d.users));
@@ -282,6 +327,10 @@ async function loadFromDb() {
 
 module.exports = {
   DELEGABLE,
+  BLUR_KEYS,
+  isChatScoped,
+  chatPkgAdd,
+  chatPkgRemove,
   resolveKey,
   commandKeyOf,
   isAdmin,

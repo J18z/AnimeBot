@@ -48,6 +48,15 @@ async function loadFromDb() {
   }
 }
 
+async function upsertDocs(list) {
+  const db = getDb();
+  if (db) for (const d of list) await db.collection(COLLECTION).replaceOne({ _id: d._id }, d, { upsert: true });
+  const byId = new Map(docs.map((d) => [d._id, d]));
+  for (const d of list) byId.set(d._id, d);
+  docs = [...byId.values()].sort((x, y) => (x.createdAt || 0) - (y.createdAt || 0));
+  rebuild();
+}
+
 const getItems = () => items;
 const getDocs = () => docs;
 const ofChar = (k) => docs.filter((d) => d.charKey === k);
@@ -127,4 +136,4 @@ function disable(chatId) {
   return true;
 }
 
-module.exports = { loadFromDb, getItems, getDocs, ofChar, listChars, addImage, removeImages, isEnabled, enable, disable, enabledChats };
+module.exports = { upsertDocs, loadFromDb, getItems, getDocs, ofChar, listChars, addImage, removeImages, isEnabled, enable, disable, enabledChats };

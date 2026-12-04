@@ -2,6 +2,16 @@
 // كل جزء = مانيفست (manifest.json: بيانات الصور) + ملفات الصور. الأجزاء مستقلة: تسترجع أي جزء لوحده.
 const cloud = require("./cloudImages");
 
+// هدف النسخ: بنك الصور (الافتراضي) أو بنك التغبيش (منفصل تماماً: حالة ونسخ وملفات خاصة)
+const IMAGES = { kind: "images", stateId: "state", prefix: "quiz-images", docs: () => cloud.getDocs(), upsert: (l) => cloud.upsertDocs(l) };
+const BLUR = {
+  kind: "blur",
+  stateId: "state_blur",
+  prefix: "quiz-blur",
+  docs: () => require("./blurImages").getDocs(),
+  upsert: (l) => require("./blurImages").upsertDocs(l),
+};
+
 const PART_BYTES = 15 * 1024 * 1024; // حجم الجزء التقريبي: صغير عشان ذاكرة الاستضافة المجانية (الذروة ≈ 3-4 أضعافه وقت الإرسال)
 
 function tarHeader(name, size) {
@@ -49,25 +59,26 @@ function tarUnpack(buf) {
 
 // ── حالة النسخ (أي صور انحفظت بأي جزء) — بالقاعدة، وبالذاكرة لو ما فيه قاعدة ──
 const { getDb } = require("./db");
-let memState = null;
-async function loadState() {
+const memStates = new Map();
+async function loadState(t = IMAGES) {
   const db = getDb();
   if (db) {
     try {
-      const d = await db.collection("imageBackup").findOne({ _id: "state" });
+      const d = await db.collection("imageBackup").findOne({ _id: t.stateId });
       return d && Array.isArray(d.parts) ? d : null;
     } catch (e) {
-      return memState;
+      return memStates.get(t.stateId) || null;
     }
   }
-  return memState;
+  return memStates.get(t.stateId) || null;
 }
-async function saveState(parts) {
-  memState = { _id: "state", parts, updatedAt: Date.now() };
+async function saveState(parts, t = IMAGES) {
+  const memState = { _id: t.stateId, parts, updatedAt: Date.now() };
+  memStates.set(t.stateId, memState);
   const db = getDb();
   if (db) {
     try {
-      await db.collection("imageBackup").replaceOne({ _id: "state" }, memState, { upsert: true });
+      await db.collection("imageBackup").replaceOne({ _id: t.stateId }, memState, { upsert: true });
     } catch (e) {
       console.error("⚠️ ما قدرت أحفظ حالة النسخ:", e && e.message);
     }
@@ -76,7 +87,7 @@ async function saveState(parts) {
 
 // يحزّم docs (بالترتيب) لأجزاء تبدأ من رقم startN ويسلّم كل جزء لـonPart(buffer, fileName, n).
 // يرجع { ok, missing:[publicId], made:[{n, ids, bytes}] }
-async function packDocs(docs, startN, onPart, onProgress) {
+async function packDocs(docs, startN, onPart, onProgress, t = IMAGES) {
   const missing = [];
   const made = [];
   let ok = 0;
@@ -87,9 +98,9 @@ async function packDocs(docs, startN, onPart, onProgress) {
   let n = startN;
   const send = async () => {
     if (!pdocs.length) return;
-    const manifest = Buffer.from(JSON.stringify({ version: 1, createdAt: Date.now(), docs: pdocs, files: files.map((f) => ({ name: f.name, publicId: f.publicId })) }, null, 1));
+    const manifest = Buffer.from(JSON.stringify({ version: 1, kind: t.kind, createdAt: Date.now(), docs: pdocs, files: files.map((f) => ({ name: f.name, publicId: f.publicId })) }, null, 1));
     const tar = tarPack([{ name: "manifest.json", data: manifest }, ...files.map((f) => ({ name: f.name, data: f.data }))]);
-    await onPart(tar, `quiz-images-part${String(n).padStart(2, "0")}.tar`, n);
+    await onPart(tar, `${t.prefix}-part${String(n).padStart(2, "0")}.tar`, n);
     made.push({ n, ids, bytes });
     n++;
     files = [];
@@ -117,20 +128,20 @@ async function packDocs(docs, startN, onPart, onProgress) {
 }
 
 // 📦 نسخ كامل: كل الصور من الصفر (يعيد ترقيم الأجزاء ويصفّر الحالة)
-async function backupAll(onPart, onProgress) {
-  const docs = cloud.getDocs();
+async function backupAll(onPart, onProgress, t = IMAGES) {
+  const docs = t.docs();
   if (!docs.length) return { total: 0, ok: 0, missing: [], parts: 0 };
-  const r = await packDocs(docs, 1, onPart, onProgress);
-  await saveState(r.made);
+  const r = await packDocs(docs, 1, onPart, onProgress, t);
+  await saveState(r.made, t);
   return { total: docs.length, ok: r.ok, missing: r.missing, parts: r.made.length };
 }
 
 // ➕ نسخ تزايدي: بس الصور الجديدة بعد آخر نسخ.
 // لو آخر جزء صغير (أقل من نصف الحجم) ندمجه مع الجديد ونرسله بنفس رقمه (يستبدل القديم عندك)
-async function backupNew(onPart, onProgress) {
-  const state = await loadState();
+async function backupNew(onPart, onProgress, t = IMAGES) {
+  const state = await loadState(t);
   if (!state || !state.parts.length) return { noState: true };
-  const docs = cloud.getDocs();
+  const docs = t.docs();
   const byId = new Map(docs.map((d) => [d._id, d]));
   const done = new Set(state.parts.flatMap((p) => p.ids));
   const fresh = docs.filter((d) => !done.has(d._id));
@@ -146,19 +157,22 @@ async function backupNew(onPart, onProgress) {
     startN = last.n;
     replaced = last.n;
   }
-  const r = await packDocs(list, startN, onPart, onProgress);
-  await saveState([...keep, ...r.made]);
+  const r = await packDocs(list, startN, onPart, onProgress, t);
+  await saveState([...keep, ...r.made], t);
   const freshIds = new Set(fresh.map((d) => d.publicId));
   const added = fresh.length - r.missing.filter((m) => freshIds.has(m)).length;
   return { total: docs.length, added, parts: r.made.map((m) => m.n), replaced, missing: r.missing };
 }
 
 // يسترجع جزء: يرفع الصور لحساب Cloudinary الحالي (متغيرات البيئة) بنفس الـpublic_id ويرجّع الوثائق
-async function restorePart(tarBuf, onProgress) {
+async function restorePart(tarBuf, onProgress, t = IMAGES) {
   const files = tarUnpack(tarBuf);
   const mf = files.find((f) => f.name === "manifest.json");
   if (!mf) throw new Error("ما لقيت manifest.json — هذا مو ملف نسخة احتياطية من البوت");
   const manifest = JSON.parse(mf.data.toString("utf8"));
+  if ((manifest.kind || "images") !== t.kind) {
+    throw new Error(`هذا ملف نسخة ${manifest.kind === "blur" ? "التغبيش" : "الصور"}، استخدم ${manifest.kind === "blur" ? ".استرجاع_التغبيش" : ".استرجاع_الصور"}`);
+  }
   const byName = new Map(files.map((f) => [f.name, f.data]));
   let uploaded = 0;
   const failed = [];
@@ -181,8 +195,8 @@ async function restorePart(tarBuf, onProgress) {
   const ok = new Set(imgs.map((f) => f.publicId).filter((p) => !failed.includes(p)));
   // نرجّع الوثائق بس لصور انرفعت فعلاً (ونضيف اللي ما كانت بالنسخة لكنها موجودة بالقاعدة ما نلمسها)
   const docs = (manifest.docs || []).filter((d) => ok.has(d.publicId));
-  await cloud.upsertDocs(docs);
+  await t.upsert(docs);
   return { uploaded, failed, docs: docs.length };
 }
 
-module.exports = { backupAll, backupNew, loadState, restorePart, tarPack, tarUnpack };
+module.exports = { IMAGES, BLUR, backupAll, backupNew, loadState, restorePart, tarPack, tarUnpack };
