@@ -83,11 +83,23 @@ async function tryAcquire() {
   return true;
 }
 
+// بعد ما ننتظر TAKEOVER_SEC ثانية والقفل لسا ماسكه غيرنا: ناخذه بالقوة. النسخة القديمة (لو كانت فعلاً حية) تكتشف
+// بنبضتها الجاية (≤20 ثانية) إن القفل راح، وتوقف نفسها (process.exit) — فما يصير تعارض مع واتساب.
+// يحل حالة النسخة القديمة اللي ما انطفت بعد إعادة النشر. LOCK_TAKEOVER_SEC=0 يعطّله (يبقى ينتظر للأبد)
+const TAKEOVER_SEC = process.env.LOCK_TAKEOVER_SEC === undefined ? 60 : Number(process.env.LOCK_TAKEOVER_SEC) || 0;
+async function forceAcquire() {
+  const db = getDb();
+  if (!db) return true;
+  await db.collection("botLock").updateOne({ _id: "singleton" }, { $set: { instanceId: INSTANCE_ID, heartbeatAt: Date.now() } }, { upsert: true });
+  return tryAcquire();
+}
+
 // يحاول ياخذ القفل بشكل متكرر لين ينجح — يُستخدم عند بدء التشغيل عشان
 // نضمن ما نتصل بواتساب إلا لما نتأكد ما فيه نسخة ثانية حية (لو فيه، ننتظر
 // لين تنتهي — عادة تصير وقت إعادة نشر، تنتهي القديمة تلقائيًا خلال ثواني)
 async function acquireWithRetry() {
   let warned = false;
+  const startedAt = Date.now();
   while (true) {
     let got;
     try {
@@ -103,11 +115,22 @@ async function acquireWithRetry() {
       console.log(`🔒 قفلنا التشغيل لهذي النسخة (instanceId=${INSTANCE_ID}).`);
       return;
     }
+    if (TAKEOVER_SEC > 0 && Date.now() - startedAt >= TAKEOVER_SEC * 1000) {
+      console.error(`⚠️ القفل ممسوك أكثر من ${TAKEOVER_SEC} ثانية — ناخذه بالقوة، والنسخة القديمة (لو حية) توقف نفسها خلال ثواني.`);
+      try {
+        if (await forceAcquire()) {
+          console.log(`🔒 أخذنا قفل التشغيل بالقوة (instanceId=${INSTANCE_ID}).`);
+          return;
+        }
+      } catch (e) {
+        console.error("⚠️ فشل أخذ القفل بالقوة:", e && e.message);
+      }
+    }
     if (!warned) {
       console.error(
         "🚫 نسخة ثانية من البوت شغّالة حاليًا! ننتظر لين تنتهي (كل 15 ثانية نعيد الفحص) عشان نتفادى تعارض " +
-          "\"device_removed\" مع واتساب. لو هذا استمر أكثر من دقيقتين وواثق ما فيه نسخة ثانية فعلية، راجع " +
-          "لوحة Render وتأكد ما فيه أكثر من خدمة (أو نسخة قديمة منسية) متصلة بنفس قاعدة البيانات."
+          "\"device_removed\" مع واتساب. هذا طبيعي بعد إعادة النشر (النسخة القديمة تنطفي خلال ثواني). " +
+          `لو استمر ${TAKEOVER_SEC || "∞"} ثانية ناخذ القفل بالقوة وتوقف القديمة نفسها.`
       );
       warned = true;
     }
