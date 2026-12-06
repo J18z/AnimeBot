@@ -726,6 +726,8 @@ async function sendStandingsList(sock, chatId, msg, list, subtitle) {
 // اللي يخلي واتساب يحط قيد مؤقت على الرقم (نفس مشكلة "Couldn't link
 // device: Try again later")
 let consecutiveLogouts = 0;
+let unusedPairingCodes = 0; // أكواد ربط انطلبت وانتهت بدون إدخال
+const MAX_UNUSED_PAIRING_CODES = 4;
 let lastLogoutTime = 0;
 const MAX_CONSECUTIVE_LOGOUTS = 3;
 const LOGOUT_WINDOW_MS = 5 * 60 * 1000; // 5 دقائق
@@ -959,6 +961,22 @@ async function connectSocketInner() {
 
       const statusCode = new Boom(lastDisconnect?.error)?.output?.statusCode;
       const shouldReconnect = statusCode !== DisconnectReason.loggedOut;
+      // 🔢 كود الربط انطلب ولا أحد دخله (انتهت صلاحيته: 408، أو 401 لو أعدنا الاتصال بجلسة نصف مربوطة):
+      // نمسح الجلسة النصف مربوطة (نبدأ نظيف)، وننتظر دقيقة قبل كود جديد، وبعد 4 أكواد ضايعة نستريح نص ساعة.
+      // طلب أكواد كل ثواني = قيد على الرقم
+      if (!state.creds.registered && sock._pairingRequested && statusCode !== 405 && statusCode !== DisconnectReason.restartRequired) {
+        unusedPairingCodes += 1;
+        await clearAuthSession();
+        if (unusedPairingCodes >= MAX_UNUSED_PAIRING_CODES) {
+          unusedPairingCodes = 0;
+          console.error(`🛑 ${MAX_UNUSED_PAIRING_CODES} أكواد ربط انتهت بدون ما أحد يدخلها. نستريح 30 دقيقة (كل كود ضايع يزيد خطر القيد على الرقم). افتح /qr وقت ما تكون جاهز.`);
+          scheduleReconnect(30 * 60 * 1000);
+        } else {
+          console.log(`⌛ الكود انتهى بدون ربط (${unusedPairingCodes}/${MAX_UNUSED_PAIRING_CODES}). كود جديد بعد دقيقة، جهّز جوالك وادخله بسرعة.`);
+          scheduleReconnect(60 * 1000);
+        }
+        return;
+      }
       if (shouldReconnect) {
         const now = Date.now();
         if (now - lastCloseTime > CLOSE_WINDOW_MS) consecutiveCloses = 0;
@@ -1015,6 +1033,7 @@ async function connectSocketInner() {
       if (currentWaVersionArr) waVersion.saveGood(currentWaVersionArr); // نحفظ النسخة اللي نجح بها الاتصال (احتياط)
       lastOpenTime = Date.now();
       consecutiveLogouts = 0; // اتصال ناجح = نصفّر العدادات
+      unusedPairingCodes = 0;
       // ✅ إصلاح مهم: ما نصفّر عداد الانقطاعات المتتالية هنا بعد، لأن
       // "open" وحده ما يعني استقرار حقيقي — لو ينقطع بعد ثواني قليلة
       // (تعارض جلسات مثلاً)، كان العداد يرجع صفر كل مرة وأبدًا ما يوصل
