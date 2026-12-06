@@ -29,6 +29,7 @@ const groupBulk = require("./groupBulk");
 const reminders = require("./reminders");
 const blurImages = require("./blurImages");
 const hiddenCommands = require("./hiddenCommands");
+const waVersion = require("./waVersion");
 const blurCommands = require("./blurCommands");
 const { startHealthServer, setQr, clearQr, setPairingCode } = require("./healthServer");
 const dmPermissions = require("./dmPermissions");
@@ -166,30 +167,17 @@ let reconnectTimer = null;
 // وأي نسخة فشلت بـ405 ننتقل عنها بالمحاولة اللي بعدها
 const failedWaVersions = new Set();
 let currentWaVersionKey = null;
+let currentWaVersionArr = null;
 async function pickWaVersion() {
-  const cands = [];
-  const add = (v, src) => {
-    if (Array.isArray(v) && v.length === 3 && !cands.some((c) => c.key === v.join("."))) cands.push({ v, key: v.join("."), src });
-  };
-  const env = String(process.env.WA_VERSION || "").match(/\d+/g);
-  if (env && env.length === 3) add(env.map(Number), "WA_VERSION");
-  const tryFetch = async (fn, src) => {
-    if (!fn) return;
-    try {
-      const r = await withTimeout(fn(), 8000);
-      if (r && r.version && !r.error) add(r.version, src);
-    } catch (e) {
-      /* نكمل للمصدر اللي بعده */
-    }
-  };
-  await tryFetch(fetchLatestWaWebVersion, "واتساب ويب");
-  await tryFetch(fetchLatestBaileysVersion, "قائمة Baileys");
+  const { cands, errors } = await waVersion.collect({ fetchLatestWaWebVersion, fetchLatestBaileysVersion }, withTimeout);
+  if (errors.length) console.log(`🔢 مصادر النسخة اللي فشلت: ${errors.join(" | ")}`);
   let pick = cands.find((c) => !failedWaVersions.has(c.key));
   if (!pick && cands.length) {
     failedWaVersions.clear();
     pick = cands[0];
   }
   currentWaVersionKey = pick ? pick.key : null;
+  currentWaVersionArr = pick ? pick.v : null;
   console.log(pick ? `🔢 نسخة واتساب: ${pick.key} (من ${pick.src})` : "🔢 نسخة واتساب: افتراضي المكتبة");
   return pick ? pick.v : undefined;
 }
@@ -1024,6 +1012,7 @@ async function connectSocketInner() {
       console.log("✅ البوت جاهز ومتصل بواتساب!");
       mediaHealth.notifyOpen();
       maintenance.noteConnected();
+      if (currentWaVersionArr) waVersion.saveGood(currentWaVersionArr); // نحفظ النسخة اللي نجح بها الاتصال (احتياط)
       lastOpenTime = Date.now();
       consecutiveLogouts = 0; // اتصال ناجح = نصفّر العدادات
       // ✅ إصلاح مهم: ما نصفّر عداد الانقطاعات المتتالية هنا بعد، لأن
@@ -1796,7 +1785,7 @@ if (rejectChangeMatch) {
       admins.addAdmin(target);
       await sock.sendMessage(
         chatId,
-        { text: `✅ تمت ترقية @${target.split("@")[0]} ادمن.\n\n> 📦 أوامره:\n${pkgBullets(admins.pkgList())}`, mentions: [target] },
+        { text: `✅ تمت ترقية @${target.split("@")[0]} ادمن.\n\n> 📦 أوامره:\n${pkgBullets(hideBlurKeys(admins.pkgList(), chatId))}`, mentions: [target] },
         { quoted: msg }
       );
     });
@@ -1954,7 +1943,7 @@ if (rejectChangeMatch) {
       admins.addChatAdmin(chatId, target);
       await sock.sendMessage(
         chatId,
-        { text: `✅ تمت ترقية @${target.split("@")[0]} ادمن بهذا الشات فقط.\n\n> 📦 أوامره (هنا بس):\n${pkgBullets(admins.chatPkgList())}`, mentions: [target] },
+        { text: `✅ تمت ترقية @${target.split("@")[0]} ادمن بهذا الشات فقط.\n\n> 📦 أوامره (هنا بس):\n${pkgBullets(hideBlurKeys(admins.chatPkgList(), chatId))}`, mentions: [target] },
         { quoted: msg }
       );
     });
